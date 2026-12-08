@@ -30,7 +30,7 @@ OK = ("#16a34a", "#22c55e")
 WARN = ("#d97706", "#f59e0b")
 ERR = ("#dc2626", "#ef4444")
 
-AUTH_LABELS = {AUTH_CLOUD: "Cloud", AUTH_PAT: "Server/DC · Token", AUTH_BASIC: "Server/DC · Passwort"}
+AUTH_LABELS = {AUTH_CLOUD: "Cloud", AUTH_PAT: "Server/DC · Token (Bearer)", AUTH_BASIC: "Server/DC · Passwort"}
 URL_HINT = re.compile(r"(/pages/|/display/|pageId=|/x/[A-Za-z0-9_-]+)")
 
 
@@ -395,7 +395,9 @@ class App(ctk.CTk):
 
     def _exporter(self) -> Exporter:
         s = self.settings
-        token = get_secret("confluence_token") or self.w["confluence_token"].get().strip()
+        # immer den Wert aus dem Feld nehmen (beim Start aus dem Tresor befüllt) - sonst
+        # würde ein geänderter, noch nicht gespeicherter Token ignoriert
+        token = self.w["confluence_token"].get().strip()
         client = build_client(s, token)
         return Exporter(s, client, log=lambda m: self.q.put(("log", m)))
 
@@ -475,7 +477,7 @@ class App(ctk.CTk):
         if self.busy or not self.job:
             return
         s = self.settings
-        token = get_secret("gitlab_token") or self.w["gitlab_token"].get().strip()
+        token = self.w["gitlab_token"].get().strip()
         if not (s.gitlab_url and s.gitlab_project and token):
             self.toast("Bitte GitLab-URL, Projekt und Token in den Einstellungen hinterlegen.", WARN)
             self.show("settings")

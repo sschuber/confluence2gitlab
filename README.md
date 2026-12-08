@@ -90,6 +90,27 @@ unvollständige oder unsaubere Ergebnisse. Dieses Tool setzt deshalb auf Folgend
 | Cloud-Panels, Entscheidungslisten | Alert, ✔️-Liste |
 | children, pagetree, Jira-JQL, include … | Hinweis (dynamisch, nicht statisch abbildbar) |
 
+## Fehlersuche: 401 / 403 bei Confluence
+
+„Verbindung testen“ zeigt die Antwort des Servers samt Diagnose: welche Anmeldeart
+gesendet wurde, als welcher Benutzer Confluence die Anfrage sieht (`X-AUSERNAME`),
+den Login-Status (`X-Seraph-LoginReason`) und ob umgeleitet wurde.
+
+| Diagnose | Ursache | Lösung |
+|---|---|---|
+| Benutzer `anonymous` bei „Token (Bearer)“ | Token ungültig, abgelaufen oder für Jira statt Confluence erstellt, oder ein SSO-/Reverse-Proxy entfernt den Header | neuen PAT in *Confluence* erzeugen, sonst IT fragen |
+| `AUTHENTICATION_DENIED` / CAPTCHA | zu viele Fehlversuche mit Basic Auth | im Browser ab- und wieder anmelden, CAPTCHA lösen |
+| PAT im Modus „Passwort“ oder „Cloud“ | PAT wurde als Basic Auth gesendet | Modus **„Server/DC · Token (Bearer)“** wählen |
+| `*.atlassian.net` mit Bearer | Cloud kennt keine PATs | Modus **„Cloud“**: E-Mail + API-Token |
+| Benutzer erkannt, trotzdem 403 | fehlende Berechtigung (Seite eingeschränkt oder „Confluence verwenden“ fehlt) | Berechtigung beantragen |
+| „wurde umgeleitet“ | Basis-URL leitet auf anderen Host um, die Anmeldung geht dabei verloren | Ziel-URL als Basis-URL eintragen |
+
+Gegenprobe ohne das Tool (Windows hat `curl.exe` eingebaut):
+
+```bash
+curl.exe -i -H "Authorization: Bearer DEIN_TOKEN" https://confluence.firma.de/rest/api/user/current
+```
+
 ## Arbeitsweise mit dem Wiki-Repo (empfohlen für viele Seiten)
 
 ```bash

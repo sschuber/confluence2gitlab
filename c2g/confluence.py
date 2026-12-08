@@ -9,6 +9,7 @@ from typing import Optional
 from urllib.parse import parse_qs, unquote_plus, urlparse
 
 import requests
+import requests.auth
 
 from .http import make_session
 
@@ -107,6 +108,27 @@ def guess_base_url(page_url: str) -> Optional[str]:
     return root
 
 
+class BearerAuth(requests.auth.AuthBase):
+    """Personal Access Token als ``Authorization: Bearer <token>``.
+
+    Bewusst als Auth-Objekt statt als fester Header: requests überschreibt einen
+    festen Authorization-Header sonst stillschweigend mit Zugangsdaten aus einer
+    ``_netrc``/``.netrc``-Datei im Benutzerprofil (z.B. von Git/curl angelegt).
+    """
+
+    def __init__(self, token: str):
+        self.token = token
+
+    def __call__(self, r):
+        r.headers["Authorization"] = f"Bearer {self.token}"
+        return r
+
+
+AUTH_NAMES = {AUTH_CLOUD: "Basic Auth (E-Mail + API-Token)",
+              AUTH_PAT: "Bearer-Token (Personal Access Token)",
+              AUTH_BASIC: "Basic Auth (Benutzer + Passwort)"}
+
+
 class ConfluenceClient:
     def __init__(self, base_url: str, auth_type: str, user: str = "", token: str = "",
                  timeout: int = 30):
@@ -116,10 +138,17 @@ class ConfluenceClient:
         self.auth_type = auth_type
         self.timeout = timeout
         self.s = make_session()
+        token = (token or "").strip()
+        if not token:
+            raise ConfluenceError("Kein Token/Passwort hinterlegt (Einstellungen).")
         if auth_type in (AUTH_CLOUD, AUTH_BASIC):
-            self.s.auth = (user, token)
+            if not user:
+                raise ConfluenceError("Für diese Anmeldeart wird ein Benutzer bzw. eine E-Mail benötigt.")
+            self.s.auth = (user.strip(), token)
         elif auth_type == AUTH_PAT:
-            self.s.headers["Authorization"] = f"Bearer {token}"
+            self.s.auth = BearerAuth(token)
+        else:
+            raise ConfluenceError(f"Unbekannte Anmeldeart: {auth_type}")
         self.is_cloud = auth_type == AUTH_CLOUD or ".atlassian.net" in self.base
         self._user_cache: dict = {}
         self._space_cache: dict = {}
@@ -135,10 +164,8 @@ class ConfluenceClient:
                 f"Details: {e}") from e
         except requests.exceptions.ConnectionError as e:
             raise ConfluenceError(f"Keine Verbindung zu {self.base} (VPN/Proxy?): {e}") from e
-        if r.status_code == 401:
-            raise ConfluenceError("401 - Anmeldung fehlgeschlagen. Benutzer/Token prüfen.")
-        if r.status_code == 403:
-            raise ConfluenceError("403 - Keine Berechtigung für diese Seite.")
+        if r.status_code in (401, 403):
+            raise ConfluenceError(self._explain_auth_error(r))
         if r.status_code == 404:
             raise ConfluenceError(f"404 - Nicht gefunden: {url}")
         if r.status_code >= 400:
@@ -150,6 +177,57 @@ class ConfluenceClient:
                 "Antwort ist kein JSON (evtl. SSO-Login-Seite). Für die REST-API bitte "
                 "API-Token bzw. Personal Access Token verwenden.")
         return r.json()
+
+    def _explain_auth_error(self, r: requests.Response) -> str:
+        """Macht aus 401/403 eine konkrete Diagnose (Confluence liefert die Gründe
+        in Headern und im Body mit - die sind Gold wert)."""
+        h = r.headers
+        seraph = h.get("X-Seraph-LoginReason", "")
+        ausername = h.get("X-AUSERNAME", "")
+        body = (r.text or "")[:2000]
+        server_msg = ""
+        try:
+            server_msg = (r.json() or {}).get("message", "")
+        except Exception:
+            m = re.search(r"<title>(.*?)</title>", body, re.S | re.I)
+            server_msg = m.group(1).strip() if m else body[:200].strip()
+
+        lines = [f"HTTP {r.status_code} von {r.url}",
+                 f"Gesendete Anmeldung: {AUTH_NAMES.get(self.auth_type, self.auth_type)}"]
+        if r.history:
+            first = r.history[0]
+            lines.append(f"Achtung: Anfrage wurde umgeleitet ({first.status_code} von {first.url}). "
+                         "Bei Umleitung auf einen anderen Host wird die Anmeldung NICHT mitgeschickt – "
+                         "bitte die Ziel-URL als Basis-URL eintragen.")
+        if server_msg:
+            lines.append(f"Server meldet: {server_msg}")
+        if seraph:
+            lines.append(f"X-Seraph-LoginReason: {seraph}")
+        if ausername:
+            lines.append(f"Confluence sieht Benutzer: {ausername}")
+
+        hints = []
+        low = (body + " " + server_msg).lower()
+        if "authentication_denied" in seraph.lower() or "captcha" in low:
+            hints.append("Confluence verlangt ein CAPTCHA (zu viele Fehlversuche). Einmal im Browser ab- und "
+                         "wieder anmelden, CAPTCHA lösen, danach erneut testen.")
+        if "connect session auth token" in low or (".atlassian.net" in r.url and self.auth_type != AUTH_CLOUD):
+            hints.append("Das ist Confluence Cloud: dort gibt es keine PATs/Bearer – Anmeldeart „Cloud“ "
+                         "mit E-Mail + API-Token wählen.")
+        if self.auth_type == AUTH_PAT and ".atlassian.net" not in r.url and ausername in ("", "anonymous"):
+            hints.append("Der Bearer-Token wurde nicht als Benutzer erkannt: Token abgelaufen/widerrufen, "
+                         "für ein anderes System erstellt (z.B. Jira statt Confluence), oder ein SSO-/Reverse-"
+                         "Proxy vor Confluence entfernt den Authorization-Header (dann IT/Admin fragen).")
+        if self.auth_type in (AUTH_BASIC, AUTH_CLOUD) and ".atlassian.net" not in r.url:
+            hints.append("Wenn Sie einen Personal Access Token verwenden: Anmeldeart „Server/DC · Token“ wählen "
+                         "(Bearer). Als Passwort per Basic Auth wird ein PAT abgelehnt.")
+        if ausername and ausername != "anonymous" and r.status_code == 403:
+            hints.append(f"Anmeldung als {ausername} hat funktioniert – es fehlt die Berechtigung "
+                         "(Seite eingeschränkt oder globale Berechtigung „Confluence verwenden“ fehlt).")
+        if hints:
+            lines.append("")
+            lines += ["→ " + x for x in hints]
+        return "\n".join(lines)
 
     def download(self, url: str, dest_path: str) -> None:
         url = url if url.startswith("http") else self.base + url
