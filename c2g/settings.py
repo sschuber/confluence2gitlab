@@ -24,9 +24,6 @@ class Settings:
     confluence_url: str = ""
     auth_type: str = "pat"            # cloud | pat | basic
     confluence_user: str = ""
-    # GitLab
-    gitlab_url: str = "https://gitlab.com"
-    gitlab_project: str = ""
     # Export
     output_dir: str = ""
     wiki_prefix: str = ""             # Unterordner im Wiki
@@ -37,7 +34,6 @@ class Settings:
     ascii_filenames: bool = False
     jira_url: str = ""
     appearance: str = "System"        # System | Dark | Light
-    preview_mode: str = "local"       # local | gitlab
 
     @classmethod
     def load(cls) -> "Settings":

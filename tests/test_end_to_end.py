@@ -1,6 +1,5 @@
-"""End-to-End gegen einen lokalen Fake-Confluence/GitLab-Server."""
+"""End-to-End gegen einen lokalen Fake-Confluence-Server."""
 import json
-import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -9,12 +8,11 @@ import pytest
 
 from c2g.confluence import ConfluenceClient
 from c2g.exporter import Exporter
-from c2g.gitlab import GitLabWikiClient
 from c2g.settings import Settings
 
 SAMPLE = (Path(__file__).parent / "sample_storage.xml").read_text(encoding="utf-8")
 PNG = b"\x89PNG\r\n\x1a\nFAKE"
-STATE = {"wiki": {}, "uploads": [], "auth": []}
+STATE = {"auth": []}
 
 
 class H(BaseHTTPRequestHandler):
@@ -53,35 +51,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "image/png")
             self.end_headers()
             return self.wfile.write(PNG)
-        m = re.match(r"/api/v4/projects/grp%2Fprj/wikis/(.+)", p)
-        if m:
-            slug = m.group(1)
-            return self._json(STATE["wiki"][slug]) if slug in STATE["wiki"] else self._json({}, 404)
-        if p == "/api/v4/projects/grp%2Fprj":
-            return self._json({"path_with_namespace": "grp/prj", "web_url": "http://gl/grp/prj"})
         self._json({"msg": "nope " + p}, 404)
-
-    def _body(self):
-        return self.rfile.read(int(self.headers.get("Content-Length", 0)))
-
-    def do_POST(self):
-        assert self.headers.get("PRIVATE-TOKEN") == "gltoken"
-        body = self._body()
-        if self.path.endswith("/wikis/attachments"):
-            name = re.search(rb'filename="([^"]+)"', body).group(1).decode()
-            STATE["uploads"].append(name)
-            return self._json({"file_path": f"uploads/abc/{name}", "link": {"url": f"uploads/abc/{name}"}}, 201)
-        if self.path.endswith("/wikis"):
-            from urllib.parse import parse_qs
-            d = {k: v[0] for k, v in parse_qs(body.decode()).items()}
-            STATE["wiki"]["%2F".join(d["title"].replace(" ", "-").split("/"))] = d
-            return self._json(d, 201)
-
-    def do_PUT(self):
-        from urllib.parse import parse_qs
-        d = {k: v[0] for k, v in parse_qs(self._body().decode()).items()}
-        STATE["wiki"][self.path.rsplit("/", 1)[1]] = d
-        self._json(d)
 
 
 @pytest.fixture(scope="module")
@@ -110,20 +80,10 @@ def test_save_local(server, tmp_path):
     assert (assets / "Logos__logo.png").read_bytes() == PNG
     text = path.read_bytes()
     assert b"\r\n" not in text and not text.startswith(b"\xef\xbb\xbf")
-    assert "uploads/Mein-Runbook-Teil-1-2/Screen%20Shot%201.png" in job.markdown
+    # Seite liegt in betrieb/ -> Bildpfad relativ zum Seitenordner
+    assert "](../uploads/Mein-Runbook-Teil-1-2/Screen%20Shot%201.png)" in job.markdown
+    md_dir = path.parent
+    import urllib.parse, re as _re
+    for link in _re.findall(r"\]\((\.\./uploads/[^)]+)\)", job.markdown):
+        assert (md_dir / urllib.parse.unquote(link)).resolve().exists(), link
     assert "Bearer secret" in STATE["auth"]
-
-
-def test_upload_create_then_update(server):
-    ex = make(server)
-    job = ex.prepare("42")
-    gl = GitLabWikiClient(server, "grp/prj", "gltoken")
-    url = ex.upload(job, job.markdown, gl)
-    assert url == "http://gl/grp/prj/-/wikis/betrieb/Mein-Runbook-Teil-1-2"
-    page = STATE["wiki"]["betrieb%2FMein-Runbook-Teil-1-2"]
-    assert page["format"] == "markdown"
-    assert "](uploads/abc/Screen Shot 1.png)" in page["content"]
-    assert "uploads/Mein-Runbook" not in page["content"]
-    # zweiter Lauf -> PUT (Update) statt Duplikat
-    ex.upload(job, job.markdown + "\nneu\n", gl)
-    assert STATE["wiki"]["betrieb%2FMein-Runbook-Teil-1-2"]["content"].endswith("neu\n")

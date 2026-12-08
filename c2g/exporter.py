@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import os
+import posixpath
 import re
 import tempfile
 import unicodedata
@@ -13,7 +14,6 @@ from urllib.parse import quote
 
 from .confluence import ConfluenceClient, ConfluenceError, Page, parse_page_input
 from .converter import AttachmentRef, ConvertContext, ConvertOptions, convert_storage
-from .gitlab import GitLabWikiClient
 from .settings import Settings
 
 Log = Callable[[str], None]
@@ -91,7 +91,10 @@ class Exporter:
             local = safe_filename(r.filename)
             if r.page_title:  # Anhang einer anderen Seite -> Präfix gegen Namenskollision
                 local = slugify(clean_title(r.page_title, self.st.ascii_filenames)) + "__" + local
-            link = quote(f"{asset_dir}/{local}", safe="/")
+            # Dateilinks löst GitLab relativ zum Ordner der Seite auf (wie das Dateisystem):
+            # Seite "betrieb/X.md" -> "../uploads/X/bild.png"
+            target = f"{asset_dir}/{local}"
+            link = quote(posixpath.relpath(target, posixpath.dirname(slug) or "."), safe="/")
             assets[link] = (r, local)
             return link
 
@@ -186,21 +189,6 @@ class Exporter:
             f.write(markdown)
         self.log(f"✔ Gespeichert: {md_path}")
         return md_path
-
-    # -------------------------------------------------------------- gitlab
-    def upload(self, job: ExportJob, markdown: str, gl: GitLabWikiClient) -> str:
-        with tempfile.TemporaryDirectory(prefix="c2g_") as tmp:
-            files = self._download_assets(job, Path(tmp))
-            for link, path in files.items():
-                self.log(f"↑ {path.name}")
-                new_link = gl.upload_attachment(str(path))
-                markdown = markdown.replace(f"]({link})", f"]({new_link})")
-        self.log(f"Speichere Wiki-Seite „{job.title}“ …")
-        gl.save_page(job.title, markdown, job.slug)
-        url = gl.page_web_url(job.slug)
-        self.log(f"✔ Im Wiki: {url}")
-        return url
-
 
 def build_client(st: Settings, token: str) -> ConfluenceClient:
     return ConfluenceClient(st.confluence_url, st.auth_type, st.confluence_user, token)

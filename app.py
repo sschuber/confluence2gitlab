@@ -20,8 +20,8 @@ import customtkinter as ctk
 from c2g import __version__
 from c2g.confluence import AUTH_BASIC, AUTH_CLOUD, AUTH_PAT, guess_base_url
 from c2g.exporter import Exporter, ExportJob, build_client
-from c2g.gitlab import GitLabWikiClient
-from c2g.preview import banner_html, render_document, render_gitlab_document
+from c2g.linkfix import LinkFixer, format_report
+from c2g.preview import render_document
 from c2g.settings import Settings, config_dir, get_secret, set_secret
 
 ACCENT = ("#2563eb", "#3b82f6")
@@ -35,7 +35,6 @@ WARN = ("#d97706", "#f59e0b")
 ERR = ("#dc2626", "#ef4444")
 
 AUTH_LABELS = {AUTH_CLOUD: "Cloud", AUTH_PAT: "Server/DC · Token (Bearer)", AUTH_BASIC: "Server/DC · Passwort"}
-PREVIEW_MODES = {"local": "Lokal", "gitlab": "GitLab (exakt)"}
 URL_HINT = re.compile(r"(/pages/|/display/|pageId=|/x/[A-Za-z0-9_-]+)")
 
 
@@ -52,6 +51,8 @@ class Card(ctk.CTkFrame):
 class App(ctk.CTk):
     def __init__(self):
         self.settings = Settings.load()
+        if get_secret("gitlab_token"):   # Altlast aus v1.x (GitLab-Anbindung entfernt)
+            set_secret("gitlab_token", "")
         ctk.set_appearance_mode(self.settings.appearance)
         ctk.set_default_color_theme("blue")
         super().__init__(fg_color=BG)
@@ -77,6 +78,7 @@ class App(ctk.CTk):
         self.pages = {
             "export": self._build_export(),
             "settings": self._build_settings(),
+            "linkfix": self._build_linkfix(),
             "help": self._build_help(),
         }
         self.show("export" if self.settings.confluence_url else "settings")
@@ -92,7 +94,7 @@ class App(ctk.CTk):
         sb = ctk.CTkFrame(self, width=230, corner_radius=0, fg_color=SIDEBAR)
         sb.grid(row=0, column=0, sticky="nsw")
         sb.grid_propagate(False)
-        sb.grid_rowconfigure(5, weight=1)
+        sb.grid_rowconfigure(6, weight=1)
 
         logo = ctk.CTkFrame(sb, fg_color="transparent")
         logo.grid(row=0, column=0, padx=22, pady=(28, 30), sticky="w")
@@ -105,6 +107,7 @@ class App(ctk.CTk):
 
         self.nav = {}
         for i, (key, label) in enumerate([("export", "⬇   Exportieren"),
+                                          ("linkfix", "🔧  Links reparieren"),
                                           ("settings", "⚙   Einstellungen"),
                                           ("help", "?   Hilfe")], start=1):
             b = ctk.CTkButton(sb, text=label, anchor="w", height=42, corner_radius=10,
@@ -114,12 +117,12 @@ class App(ctk.CTk):
             b.grid(row=i, column=0, padx=14, pady=3, sticky="ew")
             self.nav[key] = b
 
-        ctk.CTkLabel(sb, text="Darstellung", text_color="#94a3b8").grid(row=6, column=0, padx=22, sticky="w")
+        ctk.CTkLabel(sb, text="Darstellung", text_color="#94a3b8").grid(row=7, column=0, padx=22, sticky="w")
         self.appearance = ctk.CTkOptionMenu(sb, values=["System", "Hell", "Dunkel"],
                                             command=self._set_appearance, width=180)
         self.appearance.set({"Light": "Hell", "Dark": "Dunkel"}.get(self.settings.appearance, "System"))
-        self.appearance.grid(row=7, column=0, padx=22, pady=(4, 12), sticky="w")
-        ctk.CTkLabel(sb, text=f"v{__version__}", text_color="#64748b").grid(row=8, column=0, padx=22, pady=(0, 18), sticky="w")
+        self.appearance.grid(row=8, column=0, padx=22, pady=(4, 12), sticky="w")
+        ctk.CTkLabel(sb, text=f"v{__version__}", text_color="#64748b").grid(row=9, column=0, padx=22, pady=(0, 18), sticky="w")
 
     def show(self, key: str):
         for k, frame in self.pages.items():
@@ -143,7 +146,7 @@ class App(ctk.CTk):
         f.grid_rowconfigure(3, weight=1)
 
         ctk.CTkLabel(f, text="Seite exportieren", font=self.font_h1).grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(f, text="Confluence-Link einfügen, prüfen, speichern oder direkt ins GitLab-Wiki laden.",
+        ctk.CTkLabel(f, text="Confluence-Link einfügen, Ergebnis prüfen und als GitLab-Wiki-konforme Dateien speichern.",
                      text_color=MUTED).grid(row=1, column=0, sticky="w", pady=(0, 14))
 
         # --- Eingabe + Seiteninfo
@@ -214,11 +217,9 @@ class App(ctk.CTk):
                                       command=self.on_save, **mk)
         self.btn_copy = ctk.CTkButton(btns, text="📋  Kopieren", fg_color=("#475569", "#334155"),
                                       hover_color=("#334155", "#475569"), command=self.on_copy, **mk)
-        self.btn_upload = ctk.CTkButton(btns, text="⬆  Ins GitLab-Wiki", fg_color=("#c2410c", "#ea580c"),
-                                        hover_color=("#9a3412", "#c2410c"), command=self.on_upload, **mk)
         self.btn_open = ctk.CTkButton(btns, text="📂  Ordner öffnen", fg_color="transparent", border_width=1,
                                       text_color=("#0f172a", "#e2e8f0"), command=self.on_open_dir, **mk)
-        for i, b in enumerate([self.btn_save, self.btn_copy, self.btn_upload, self.btn_open]):
+        for i, b in enumerate([self.btn_save, self.btn_copy, self.btn_open]):
             b.grid(row=0, column=i, padx=(0, 8))
         self.progress = ctk.CTkProgressBar(btns, mode="indeterminate", width=160, progress_color=ACCENT)
         self.progress.grid(row=0, column=5, padx=(8, 8))
@@ -232,15 +233,11 @@ class App(ctk.CTk):
     def _build_preview(self, tab):
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(1, weight=1)
-        bar = ctk.CTkFrame(tab, fg_color="transparent")  # Moduswahl, Hinweis, Knöpfe
+        bar = ctk.CTkFrame(tab, fg_color="transparent")
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         bar.grid_columnconfigure(0, weight=1)
-        self.preview_mode = ctk.CTkSegmentedButton(bar, values=list(PREVIEW_MODES.values()),
-                                                   command=self._preview_mode_changed, selected_color=ACCENT)
-        self.preview_mode.set(PREVIEW_MODES.get(self.settings.preview_mode, PREVIEW_MODES["local"]))
-        self.preview_mode.grid(row=0, column=0, sticky="w")
-        self.lbl_preview = ctk.CTkLabel(bar, text="", text_color=MUTED, anchor="w")
-        self.lbl_preview.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ctk.CTkLabel(bar, text="Gerenderte Vorschau, nah am GitLab-Wiki. Mermaid-Diagramme und farbige "
+                     "Emojis zeigt nur der Browser.", text_color=MUTED, anchor="w").grid(row=0, column=0, sticky="w")
         ctk.CTkButton(bar, text="⟳  Aktualisieren", width=130, height=32, corner_radius=8,
                       fg_color=("#e2e8f0", "#2b3240"), text_color=("#0f172a", "#e2e8f0"),
                       hover_color=("#cbd5e1", "#374151"),
@@ -251,8 +248,6 @@ class App(ctk.CTk):
         self._preview_key = None
         self._preview_html = ""
         self._preview_base = None
-        self._render_seq = 0
-        self._update_preview_label()
         try:
             from tkinterweb import HtmlFrame
 
@@ -279,79 +274,34 @@ class App(ctk.CTk):
         root.mkdir(parents=True, exist_ok=True)
         return root
 
-    def _preview_mode_changed(self, label: str):
-        mode = next(k for k, v in PREVIEW_MODES.items() if v == label)
-        if mode == "gitlab" and not self._gitlab_ready():
-            self.toast("Für die exakte Vorschau GitLab-URL, Projekt und Token in den Einstellungen eintragen.", WARN)
-            self.preview_mode.set(PREVIEW_MODES["local"])
-            mode = "local"
-        self.settings.preview_mode = mode
-        self.settings.save()
-        self._update_preview_label()
-        self._render_preview(force=True)
+    def _preview_page_dir(self) -> Path:
+        """Ordner der Seite im Vorschau-Cache: relative Links (../uploads/…) lösen sich
+        dort genauso auf wie später im Wiki-Repo."""
+        root = self._preview_root()
+        d = root / Path(*self.job.md_relpath.split("/")).parent if self.job else root
+        d.mkdir(parents=True, exist_ok=True)
+        return d
 
-    def _update_preview_label(self):
-        if self.settings.preview_mode == "gitlab":
-            text = ("Exakt: GitLab rendert das Markdown selbst (Markdown-API). Seitenlinks löst GitLab dabei im "
-                    "Projekt- statt im Wiki-Kontext auf.")
-        else:
-            text = "Lokal und offline, nah am GitLab-Wiki. Mermaid und farbige Emojis zeigt nur der Browser."
-        self.lbl_preview.configure(text=text)
-
-    def _gitlab_ready(self) -> bool:
-        s = self._collect_settings()
-        return bool(s.gitlab_url and s.gitlab_project and self.w["gitlab_token"].get().strip())
-
-    def _build_preview_html(self, md: str, dark: bool, for_browser: bool, on_ready):
-        """Erzeugt das Vorschau-HTML lokal (sofort) oder über GitLab (im Hintergrund)
-        und ruft on_ready(html) im GUI-Thread auf."""
+    def _build_preview_html(self, md: str, dark: bool, for_browser: bool) -> str:
         title = self.job.page.title if self.job else "Vorschau"
-        if self.settings.preview_mode != "gitlab":
-            try:
-                on_ready(render_document(md, title=title, dark=dark, for_browser=for_browser))
-            except Exception as e:  # noqa: BLE001
-                on_ready(f"<pre>Vorschau-Fehler: {e}</pre>")
-            return
-        s = self._collect_settings()
-        token = self.w["gitlab_token"].get().strip()
-        marker = (self.job.asset_dir + "/") if self.job else ""
-        self._render_seq += 1
-        seq = self._render_seq
-        self.set_status("GitLab rendert die Vorschau …", ACCENT)
-
-        def work():
-            try:
-                html = GitLabWikiClient(s.gitlab_url, s.gitlab_project, token).render_markdown(md)
-                host = urlparse(s.gitlab_url).netloc
-                doc = render_gitlab_document(html, s.gitlab_url, title, dark, for_browser, marker)
-                self.q.put(("call", lambda _: done(doc, f"Von GitLab gerendert ({host})"), None))
-            except Exception as e:  # noqa: BLE001
-                msg = f"GitLab-Rendering fehlgeschlagen – lokale Vorschau angezeigt. Grund: {e}"
-                local = render_document(md, title=title, dark=dark, for_browser=for_browser)
-                local = local.replace("<body>", "<body>" + banner_html(msg, ok=False), 1)
-                self.q.put(("call", lambda _: done(local, "GitLab-Rendering fehlgeschlagen", error=True), None))
-
-        def done(doc, status, error=False):
-            if seq != self._render_seq:   # inzwischen neuer Auftrag -> verwerfen
-                return
-            self.set_status(status, ERR if error else OK)
-            on_ready(doc)
-
-        threading.Thread(target=work, daemon=True).start()
+        try:
+            return render_document(md, title=title, dark=dark, for_browser=for_browser)
+        except Exception as e:  # noqa: BLE001
+            return f"<pre>Vorschau-Fehler: {e}</pre>"
 
     def _render_preview(self, force: bool = False):
         if self.preview is None or self.tabs.get() != "Vorschau":
             return
         md = self._current_md()
         dark = ctk.get_appearance_mode() == "Dark"
-        key = (md, dark, id(self.job), self.settings.preview_mode)
+        key = (md, dark, id(self.job))
         if key == self._preview_key and not force:
             return
         self._preview_key = key
-        self._build_preview_html(md, dark, False, self._show_preview_html)
+        self._show_preview_html(self._build_preview_html(md, dark, False))
 
     def _show_preview_html(self, html: str):
-        self._preview_base = self._preview_root().as_uri() + "/"
+        self._preview_base = self._preview_page_dir().as_uri() + "/"
         self._preview_html = html
         try:
             pos = self.preview.yview()[0]
@@ -376,7 +326,7 @@ class App(ctk.CTk):
             if path.is_file():  # Anhang (PDF, Bild …) mit Standardprogramm öffnen
                 webbrowser.open(path.as_uri())
                 return
-        self.toast(f"Wiki-Link „{rel}“ – funktioniert nach dem Import im GitLab-Wiki.", ACCENT)
+        self.toast(f"Wiki-Link „{rel}“ – funktioniert im GitLab-Wiki.", ACCENT)
 
     def on_preview_browser(self):
         md = self._current_md()
@@ -384,13 +334,9 @@ class App(ctk.CTk):
             self.toast("Noch kein Markdown vorhanden.", WARN)
             return
         dark = ctk.get_appearance_mode() == "Dark"
-        path = self._preview_root() / "vorschau.html"
-
-        def open_it(html: str):
-            path.write_text(html, encoding="utf-8")
-            webbrowser.open(path.as_uri())
-
-        self._build_preview_html(md, dark, True, open_it)
+        path = self._preview_page_dir() / "_vorschau.html"
+        path.write_text(self._build_preview_html(md, dark, True), encoding="utf-8")
+        webbrowser.open(path.as_uri())
 
     def _prefetch_preview_assets(self, job: ExportJob):
         """Bilder im Hintergrund in den Vorschau-Cache laden (blockiert nichts)."""
@@ -456,17 +402,8 @@ class App(ctk.CTk):
                       fg_color=ACCENT, hover_color=ACCENT_HOVER).grid(row=6, column=1, sticky="w", pady=(6, 16))
         self._auth_changed()
 
-        # GitLab
-        g = section(1, "GitLab (optional)", "Nur für „Ins GitLab-Wiki“. Token: Projekt- oder Personal Access Token "
-                    "mit Scope „api“ und mindestens Rolle Developer.")
-        field(g, 2, "gitlab_url", "GitLab-URL", s.gitlab_url, placeholder="https://gitlab.firma.de")
-        field(g, 3, "gitlab_project", "Projekt", s.gitlab_project, placeholder="gruppe/projekt  oder Projekt-ID")
-        field(g, 4, "gitlab_token", "Token", get_secret("gitlab_token"), secret=True)
-        ctk.CTkButton(g, text="Verbindung testen", width=170, command=self.on_test_gitlab,
-                      fg_color=ACCENT, hover_color=ACCENT_HOVER).grid(row=5, column=1, sticky="w", pady=(6, 16))
-
         # Konvertierung
-        k = section(2, "Konvertierung", "Diese Optionen wirken beim nächsten „Konvertieren“.")
+        k = section(1, "Konvertierung", "Diese Optionen wirken beim nächsten „Konvertieren“.")
         field(k, 2, "wiki_prefix", "Wiki-Unterordner", s.wiki_prefix, placeholder="leer = Wiki-Wurzel, z.B. handbuch/betrieb")
         field(k, 3, "jira_url", "Jira-URL", s.jira_url, placeholder="https://jira.firma.de  (für Jira-Makros)")
         sw = ctk.CTkFrame(k, fg_color="transparent")
@@ -501,7 +438,7 @@ class App(ctk.CTk):
 
     def _collect_settings(self) -> Settings:
         s = self.settings
-        for key in ("confluence_url", "confluence_user", "gitlab_url", "gitlab_project", "wiki_prefix", "jira_url"):
+        for key in ("confluence_url", "confluence_user", "wiki_prefix", "jira_url"):
             setattr(s, key, self.w[key].get().strip())
         s.confluence_url = s.confluence_url.rstrip("/")
         s.auth_type = self._auth_type()
@@ -513,10 +450,9 @@ class App(ctk.CTk):
     def on_save_settings(self):
         s = self._collect_settings()
         s.save()
-        ok1 = set_secret("confluence_token", self.w["confluence_token"].get().strip())
-        ok2 = set_secret("gitlab_token", self.w["gitlab_token"].get().strip())
+        ok = set_secret("confluence_token", self.w["confluence_token"].get().strip())
         msg = "Einstellungen gespeichert."
-        if not (ok1 and ok2):
+        if not ok:
             msg += "\nHinweis: Tokens konnten nicht sicher gespeichert werden (kein Keyring verfügbar)."
         self.toast(msg, OK)
 
@@ -526,11 +462,103 @@ class App(ctk.CTk):
         self.run(lambda: build_client(s, token).test(),
                  lambda name: self.toast(f"Confluence OK – angemeldet als {name}", OK), "Teste Confluence …")
 
-    def on_test_gitlab(self):
-        s = self._collect_settings()
-        token = self.w["gitlab_token"].get().strip()
-        self.run(lambda: GitLabWikiClient(s.gitlab_url, s.gitlab_project, token).test(),
-                 lambda name: self.toast(f"GitLab OK – Projekt {name}", OK), "Teste GitLab …")
+    # ---------------------------------------------------------- linkfix
+    def _build_linkfix(self):
+        f = ctk.CTkFrame(self, fg_color="transparent")
+        f.grid_columnconfigure(0, weight=1)
+        f.grid_rowconfigure(3, weight=1)
+        ctk.CTkLabel(f, text="Links reparieren", font=self.font_h1).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(f, text="Nach dem Verschieben von Seiten: prüft alle .md-Dateien im Wiki-Ordner und "
+                     "berechnet kaputte Links auf Bilder, Anhänge und Seiten neu.",
+                     text_color=MUTED).grid(row=1, column=0, sticky="w", pady=(0, 14))
+        c = Card(f)
+        c.grid(row=2, column=0, sticky="ew", pady=(0, 14))
+        c.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(c, text="Wiki-Ordner", text_color=MUTED).grid(row=0, column=0, padx=(16, 8), pady=(16, 6))
+        self.lf_dir = ctk.CTkEntry(c, height=36, corner_radius=8,
+                                   placeholder_text="Wurzel des Wiki-Repos (dort, wo uploads/ liegt)")
+        self.lf_dir.grid(row=0, column=1, sticky="ew", pady=(16, 6))
+        if self.settings.output_dir:
+            self.lf_dir.insert(0, self.settings.output_dir)
+        ctk.CTkButton(c, text="…", width=40, height=36, corner_radius=8, fg_color=("#e2e8f0", "#2b3240"),
+                      text_color=("#0f172a", "#e2e8f0"), hover_color=("#cbd5e1", "#374151"),
+                      command=self._lf_choose).grid(row=0, column=2, padx=(6, 16), pady=(16, 6))
+        row = ctk.CTkFrame(c, fg_color="transparent")
+        row.grid(row=1, column=0, columnspan=3, sticky="ew", padx=16, pady=(6, 16))
+        row.grid_columnconfigure(3, weight=1)
+        self.lf_pages = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(row, text="auch Links auf andere Seiten prüfen", variable=self.lf_pages,
+                      progress_color=ACCENT).grid(row=0, column=0, padx=(0, 18))
+        mk = dict(height=40, corner_radius=10, font=ctk.CTkFont(size=13, weight="bold"))
+        ctk.CTkButton(row, text="🔍  Prüfen", fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      command=lambda: self.on_linkfix(False), **mk).grid(row=0, column=1, padx=(0, 8))
+        ctk.CTkButton(row, text="🔧  Reparieren", fg_color=OK, hover_color=("#15803d", "#16a34a"),
+                      command=lambda: self.on_linkfix(True), **mk).grid(row=0, column=2)
+        self.lf_summary = ctk.CTkLabel(row, text="", text_color=MUTED)
+        self.lf_summary.grid(row=0, column=3, sticky="e")
+        out = Card(f)
+        out.grid(row=3, column=0, sticky="nsew")
+        out.grid_columnconfigure(0, weight=1)
+        out.grid_rowconfigure(0, weight=1)
+        self.lf_out = ctk.CTkTextbox(out, font=self.font_mono, wrap="none", corner_radius=10,
+                                     fg_color=("#f8fafc", "#151922"))
+        self.lf_out.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
+        self.lf_out.insert("end", "Tipp: Vorher committen – dann zeigt „git diff“ genau, was repariert wurde.\n")
+        self.lf_out.configure(state="disabled")
+        return f
+
+    def _lf_choose(self):
+        d = filedialog.askdirectory(title="Wurzel des Wiki-Repos wählen")
+        if d:
+            self.lf_dir.delete(0, "end")
+            self.lf_dir.insert(0, d)
+
+    def on_linkfix(self, apply: bool):
+        d = self.lf_dir.get().strip()
+        if not d or not os.path.isdir(d):
+            self.toast("Bitte einen vorhandenen Wiki-Ordner wählen.", WARN)
+            return
+        if apply:
+            # erst prüfen, dann mit konkreter Zahl nachfragen
+            try:
+                dry = LinkFixer(d, fix_pages=self.lf_pages.get()).run(apply=False)
+            except Exception as e:  # noqa: BLE001
+                messagebox.showerror("Fehler", str(e))
+                return
+            if not dry.fixed:
+                self._lf_show(dry, False)
+                self.toast("Nichts zu reparieren.", OK)
+                return
+            if not messagebox.askyesno("Links reparieren",
+                                       f"{len(dry.fixed)} Links in {len(dry.files_changed)} Dateien ändern?\n\n"
+                                       "Tipp: Vorher committen, dann ist alles per Git nachvollziehbar."):
+                return
+        fix_pages = self.lf_pages.get()
+        self.run(lambda: LinkFixer(d, fix_pages=fix_pages).run(apply=apply),
+                 lambda rep: self._lf_show(rep, apply), "Prüfe Links …" if not apply else "Repariere Links …")
+
+    def _lf_show(self, rep, applied: bool):
+        self.lf_out.configure(state="normal")
+        self.lf_out.delete("1.0", "end")
+        self.lf_out.insert("end", format_report(rep, applied))
+        dark = ctk.get_appearance_mode() == "Dark"
+        self.lf_out.tag_config("ok", foreground="#22c55e" if dark else "#15803d")
+        self.lf_out.tag_config("bad", foreground="#f87171" if dark else "#b91c1c")
+        self.lf_out.tag_config("new", foreground="#60a5fa" if dark else "#1d4ed8")
+        for i, line in enumerate(self.lf_out.get("1.0", "end-1c").split("\n"), start=1):
+            if line.startswith(("Repariert", "Reparierbar", "✔")):
+                self.lf_out.tag_add("ok", f"{i}.0", f"{i}.end")
+            elif line.startswith("Nicht automatisch") or line.startswith("      ") and not line.startswith("   →"):
+                if line.startswith("Nicht") or "gefunden" in line or "mehrdeutig" in line:
+                    self.lf_out.tag_add("bad", f"{i}.0", f"{i}.end")
+            if line.startswith("   →"):
+                self.lf_out.tag_add("new", f"{i}.0", f"{i}.end")
+        self.lf_out.configure(state="disabled")
+        verb = "repariert" if applied else "reparierbar"
+        self.lf_summary.configure(
+            text=f"{rep.links_checked} Links · {len(rep.fixed)} {verb} · {len(rep.unresolved)} offen",
+            text_color=ERR if rep.unresolved else OK)
+        self.set_status("Links " + ("repariert" if applied else "geprüft"), OK)
 
     # ------------------------------------------------------------------ help
     def _build_help(self):
@@ -664,33 +692,6 @@ class App(ctk.CTk):
         self.clipboard_append(self._current_md())
         self.toast("Markdown in die Zwischenablage kopiert.", OK)
 
-    def on_upload(self):
-        if self.busy or not self.job:
-            return
-        s = self.settings
-        token = self.w["gitlab_token"].get().strip()
-        if not (s.gitlab_url and s.gitlab_project and token):
-            self.toast("Bitte GitLab-URL, Projekt und Token in den Einstellungen hinterlegen.", WARN)
-            self.show("settings")
-            return
-        if not messagebox.askyesno("Ins Wiki hochladen",
-                                   f"Seite „{self.job.title}“ im Projekt {s.gitlab_project} anlegen bzw. "
-                                   f"aktualisieren?\n\nEine vorhandene Seite gleichen Namens wird überschrieben "
-                                   f"(die Wiki-Historie bleibt erhalten)."):
-            return
-        md, job = self._current_md(), self.job
-
-        def work():
-            gl = GitLabWikiClient(s.gitlab_url, s.gitlab_project, token)
-            return self._exporter().upload(job, md, gl)
-
-        def done(url):
-            if messagebox.askyesno("Fertig", f"Seite ist im Wiki:\n{url}\n\nIm Browser öffnen?"):
-                webbrowser.open(url)
-            self.set_status("Hochgeladen ✔", OK)
-
-        self.run(work, done, "Lade ins GitLab-Wiki hoch …")
-
     def on_open_dir(self):
         d = self.out_dir.get().strip()
         if not d or not os.path.isdir(d):
@@ -730,8 +731,6 @@ class App(ctk.CTk):
                     self.busy = False
                     self._set_busy(False)
                     item[1](item[2])
-                elif item[0] == "call":
-                    item[1](item[2])
                 elif item[0] == "preview_assets":
                     if item[1] is self.job:
                         self._render_preview(force=True)
@@ -756,7 +755,7 @@ class App(ctk.CTk):
             self.progress.grid_remove()
 
     def _set_actions(self, enabled: bool):
-        for b in (self.btn_save, self.btn_copy, self.btn_upload):
+        for b in (self.btn_save, self.btn_copy):
             b.configure(state="normal" if enabled else "disabled")
 
     def set_status(self, text: str, color=MUTED):
@@ -834,9 +833,9 @@ HELP_TEXT = """1.  Einstellungen → Confluence-Basis-URL und Token eintragen, �
 
 Vorschau: Der Reiter „Vorschau“ (Strg+P) zeigt das Markdown gerendert – inklusive Bildern, Tabellen, Hinweisboxen und Inhaltsverzeichnis. „Im Browser öffnen“ zeigt zusätzlich Mermaid-Diagramme. Änderungen im Editor sind beim Wechsel in die Vorschau sofort sichtbar.
 
-4a. „Speichern“ – schreibt <Seitenname>.md und die Bilder nach uploads/<Seitenname>/ in den Zielordner. Ideal: Zielordner = lokaler Klon des Wiki-Repos (git clone https://gitlab.firma.de/gruppe/projekt.wiki.git). Danach: git add, commit, push.
+Links reparieren: Werden .md-Dateien in andere Ordner verschoben, stimmen relative Bildpfade (../uploads/…) nicht mehr. Die Seite „Links reparieren“ (oder fix_links.py) prüft den ganzen Wiki-Ordner und berechnet die Links neu.
 
-4b. „Ins GitLab-Wiki“ – lädt Bilder über die Wiki-API hoch und legt die Seite an bzw. aktualisiert sie. Kein Git nötig.
+4.  „Speichern“ – schreibt <Seitenname>.md und die Bilder nach uploads/<Seitenname>/ in den Zielordner. Ideal: Zielordner = lokaler Klon des Wiki-Repos (git clone https://gitlab.firma.de/gruppe/projekt.wiki.git). Danach: git add, commit, push.
 
 Was wird umgewandelt?
 •  Überschriften, Absätze, Fett/Kursiv/Durchgestrichen, Links, Listen, Aufgabenlisten
