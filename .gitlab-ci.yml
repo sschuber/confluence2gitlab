@@ -16,7 +16,7 @@ build-exe:
     - choco install python312 -y --no-progress
     - $env:PATH = "C:\Python312;C:\Python312\Scripts;$env:PATH"
     - python -m pip install -r requirements.txt pyinstaller
-    - python -m PyInstaller --noconfirm --onefile --windowed --name Confluence2GitLab --icon assets\icon.ico --add-data "assets;assets" --collect-all customtkinter --hidden-import keyring.backends.Windows app.py
+    - python -m PyInstaller --noconfirm --onefile --windowed --name Confluence2GitLab --icon assets\icon.ico --add-data "assets;assets" --collect-all customtkinter --collect-all tkinterweb --collect-all tkinterweb_tkhtml --collect-all pygments --hidden-import keyring.backends.Windows app.py
   artifacts:
     paths: [dist/Confluence2GitLab.exe]
     expire_in: 30 days

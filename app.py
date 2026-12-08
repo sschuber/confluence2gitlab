@@ -8,8 +8,11 @@ import subprocess
 import sys
 import threading
 import traceback
+import tempfile
 import webbrowser
 from pathlib import Path
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
@@ -18,6 +21,7 @@ from c2g import __version__
 from c2g.confluence import AUTH_BASIC, AUTH_CLOUD, AUTH_PAT, guess_base_url
 from c2g.exporter import Exporter, ExportJob, build_client
 from c2g.gitlab import GitLabWikiClient
+from c2g.preview import render_document
 from c2g.settings import Settings, config_dir, get_secret, set_secret
 
 ACCENT = ("#2563eb", "#3b82f6")
@@ -79,6 +83,7 @@ class App(ctk.CTk):
         self.bind("<FocusIn>", self._on_focus)
         self.bind("<Control-s>", lambda e: self.on_save())
         self.bind("<Control-Return>", lambda e: self.on_convert())
+        self.bind("<Control-p>", lambda e: self.show_preview())
         self.after(100, self._poll)
 
     # ================================================================ layout
@@ -128,6 +133,7 @@ class App(ctk.CTk):
         self.settings.appearance = mode
         self.settings.save()
         self.after(50, self._highlight)
+        self.after(80, lambda: self._render_preview(force=True))
 
     # ---------------------------------------------------------------- export
     def _build_export(self):
@@ -164,13 +170,16 @@ class App(ctk.CTk):
         self.chips.grid(row=1, column=0, sticky="w", pady=(6, 0))
 
         # --- Editor / Protokoll
-        self.tabs = ctk.CTkTabview(f, corner_radius=14, fg_color=CARD, segmented_button_selected_color=ACCENT)
+        self.tabs = ctk.CTkTabview(f, corner_radius=14, fg_color=CARD, segmented_button_selected_color=ACCENT,
+                                   command=self._tab_changed)
         self.tabs.grid(row=3, column=0, sticky="nsew")
         t_md = self.tabs.add("Markdown")
+        t_prev = self.tabs.add("Vorschau")
         t_log = self.tabs.add("Protokoll")
         for t in (t_md, t_log):
             t.grid_columnconfigure(0, weight=1)
             t.grid_rowconfigure(0, weight=1)
+        self._build_preview(t_prev)
         self.editor = ctk.CTkTextbox(t_md, font=self.font_mono, wrap="none", corner_radius=10,
                                      undo=True, fg_color=("#f8fafc", "#151922"))
         self.editor.grid(row=0, column=0, sticky="nsew")
@@ -217,6 +226,118 @@ class App(ctk.CTk):
         self.status.grid(row=0, column=6, sticky="e")
         self._set_actions(False)
         return f
+
+    # --------------------------------------------------------------- preview
+    def _build_preview(self, tab):
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+        bar = ctk.CTkFrame(tab, fg_color="transparent")
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        bar.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(bar, text="Gerenderte Vorschau, nah am GitLab-Wiki. Mermaid-Diagramme und farbige "
+                     "Emojis zeigt nur der Browser.", text_color=MUTED, anchor="w").grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(bar, text="⟳  Aktualisieren", width=130, height=32, corner_radius=8,
+                      fg_color=("#e2e8f0", "#2b3240"), text_color=("#0f172a", "#e2e8f0"),
+                      hover_color=("#cbd5e1", "#374151"),
+                      command=lambda: self._render_preview(force=True)).grid(row=0, column=1, padx=(8, 6))
+        ctk.CTkButton(bar, text="🌐  Im Browser öffnen", width=170, height=32, corner_radius=8,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      command=self.on_preview_browser).grid(row=0, column=2)
+        self._preview_key = None
+        self._preview_html = ""
+        self._preview_base = None
+        try:
+            from tkinterweb import HtmlFrame
+
+            self.preview = HtmlFrame(tab, messages_enabled=False, on_link_click=self._preview_link,
+                                     horizontal_scrollbar="auto", vertical_scrollbar="auto")
+            self.preview.grid(row=1, column=0, sticky="nsew")
+        except Exception as e:  # z.B. Tkhtml-Bibliothek fehlt -> Browser-Vorschau bleibt nutzbar
+            self.preview = None
+            ctk.CTkLabel(tab, text=f"Eingebettete Vorschau nicht verfügbar ({e}).\n"
+                         "„Im Browser öffnen“ funktioniert trotzdem.", text_color=MUTED).grid(row=1, column=0)
+
+    def show_preview(self):
+        self.show("export")
+        self.tabs.set("Vorschau")
+        self._render_preview()
+
+    def _tab_changed(self):
+        if self.tabs.get() == "Vorschau":
+            self._render_preview()
+
+    def _preview_root(self) -> Path:
+        root = (Exporter.preview_root(self.job) if self.job
+                else Path(tempfile.gettempdir()) / "Confluence2GitLab" / "preview" / "_ohne_seite")
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _render_preview(self, force: bool = False):
+        if self.preview is None or self.tabs.get() != "Vorschau":
+            return
+        md = self._current_md()
+        dark = ctk.get_appearance_mode() == "Dark"
+        key = (md, dark, id(self.job))
+        if key == self._preview_key and not force:
+            return
+        self._preview_key = key
+        title = self.job.page.title if self.job else "Vorschau"
+        try:
+            html = render_document(md, title=title, dark=dark)
+        except Exception as e:  # noqa: BLE001
+            html = f"<pre>Vorschau-Fehler: {e}</pre>"
+        self._preview_base = self._preview_root().as_uri() + "/"
+        self._preview_html = html
+        try:
+            pos = self.preview.yview()[0]
+        except Exception:
+            pos = 0.0
+        self.preview.load_html(html, base_url=self._preview_base)
+        self.after(150, lambda: self.preview.yview_moveto(pos))
+
+    def _preview_link(self, url: str):
+        u = urlparse(url)
+        if u.scheme in ("http", "https", "mailto"):
+            webbrowser.open(url)
+            return
+        base = self._preview_base or ""
+        rel = unquote(url[len(base):]) if base and url.startswith(base) else unquote(url)
+        if u.fragment and rel.startswith("#"):
+            # Sprung innerhalb der Seite (Inhaltsverzeichnis, Anker)
+            self.preview.load_html(self._preview_html, base_url=base, fragment=u.fragment)
+            return
+        if u.scheme == "file":
+            path = Path(url2pathname(u.path))
+            if path.is_file():  # Anhang (PDF, Bild …) mit Standardprogramm öffnen
+                webbrowser.open(path.as_uri())
+                return
+        self.toast(f"Wiki-Link „{rel}“ – funktioniert nach dem Import im GitLab-Wiki.", ACCENT)
+
+    def on_preview_browser(self):
+        md = self._current_md()
+        if not md.strip():
+            self.toast("Noch kein Markdown vorhanden.", WARN)
+            return
+        dark = ctk.get_appearance_mode() == "Dark"
+        title = self.job.page.title if self.job else "Vorschau"
+        path = self._preview_root() / "vorschau.html"
+        path.write_text(render_document(md, title=title, dark=dark, for_browser=True), encoding="utf-8")
+        webbrowser.open(path.as_uri())
+
+    def _prefetch_preview_assets(self, job: ExportJob):
+        """Bilder im Hintergrund in den Vorschau-Cache laden (blockiert nichts)."""
+        if not job.assets:
+            return
+        s, token = self.settings, self.w["confluence_token"].get().strip()
+
+        def work():
+            try:
+                Exporter(s, build_client(s, token), log=lambda m: None).fetch_preview_assets(job)
+                self.q.put(("preview_assets", job))
+            except Exception as e:  # noqa: BLE001
+                self.q.put(("log", f"Vorschau: Bilder konnten nicht geladen werden ({e})"))
+
+        threading.Thread(target=work, daemon=True).start()
 
     # -------------------------------------------------------------- settings
     def _build_settings(self):
@@ -439,6 +560,8 @@ class App(ctk.CTk):
                          text_color=("#0f172a", "#f8fafc")).grid(row=0, column=i, padx=(0, 6))
         self._set_actions(True)
         self._update_target()
+        self._prefetch_preview_assets(job)
+        self._render_preview(force=True)
         if job.warnings:
             self.tabs.set("Markdown")
             self.set_status(f"Fertig – {len(job.warnings)} Hinweise im Protokoll prüfen", WARN)
@@ -539,6 +662,9 @@ class App(ctk.CTk):
                     self.busy = False
                     self._set_busy(False)
                     item[1](item[2])
+                elif item[0] == "preview_assets":
+                    if item[1] is self.job:
+                        self._render_preview(force=True)
                 elif item[0] == "error":
                     self.busy = False
                     self._set_busy(False)
@@ -635,6 +761,8 @@ HELP_TEXT = """1.  Einstellungen → Confluence-Basis-URL und Token eintragen, �
 2.  Im Browser die Confluence-Seite öffnen und den Link kopieren. Beim Zurückwechseln ins Tool wird er automatisch übernommen (oder „Einfügen“).
 
 3.  „Konvertieren“ – das Tool holt die Seite im Confluence-Speicherformat über die REST-API und erzeugt GitLab-Markdown. Das Ergebnis kann im Editor noch angepasst werden. Hinweise (z.B. nicht übertragbare Makros) stehen im Protokoll und als Kommentar im Markdown.
+
+Vorschau: Der Reiter „Vorschau“ (Strg+P) zeigt das Markdown gerendert – inklusive Bildern, Tabellen, Hinweisboxen und Inhaltsverzeichnis. „Im Browser öffnen“ zeigt zusätzlich Mermaid-Diagramme. Änderungen im Editor sind beim Wechsel in die Vorschau sofort sichtbar.
 
 4a. „Speichern“ – schreibt <Seitenname>.md und die Bilder nach uploads/<Seitenname>/ in den Zielordner. Ideal: Zielordner = lokaler Klon des Wiki-Repos (git clone https://gitlab.firma.de/gruppe/projekt.wiki.git). Danach: git add, commit, push.
 

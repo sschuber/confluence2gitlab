@@ -17,7 +17,26 @@ per REST-API abruft, in **GitLab Flavored Markdown** umwandelt und dann wahlweis
 | 3 | Confluence-Seite im Browser öffnen, Link kopieren, ins Tool wechseln (der Link wird automatisch übernommen) |
 | 4 | **Konvertieren** → Ergebnis im Editor prüfen → **Speichern** oder **Ins GitLab-Wiki** |
 
-Tastenkürzel: `Strg+Enter` konvertiert, `Strg+S` speichert.
+Tastenkürzel: `Strg+Enter` konvertiert, `Strg+S` speichert, `Strg+P` öffnet die Vorschau.
+
+### Vorschau
+
+![Vorschau](assets/screenshot-vorschau.png)
+
+Der Reiter **Vorschau** zeigt das Markdown so, wie es im GitLab-Wiki aussehen wird: Überschriften,
+Tabellen (auch HTML-Tabellen mit Markdown-Inhalt), Hinweisboxen (`> [!note]`), `[[_TOC_]]` mit
+klickbaren Einträgen, Aufgabenlisten, Bildbreiten (`{width=…}`) und Code mit Syntaxhervorhebung.
+Bilder lädt das Tool nach dem Konvertieren im Hintergrund in einen Vorschau-Cache unter `%TEMP%`.
+Was du im Editor änderst, ist beim Wechsel in die Vorschau sofort zu sehen. Externe Links öffnen
+im Browser.
+
+**Im Browser öffnen** zeigt dieselbe Seite im Standardbrowser. Dort erscheinen zusätzlich
+Mermaid-Diagramme (Script vom CDN jsDelivr; ist das gesperrt, bleibt der Diagramm-Code sichtbar)
+und farbige Emojis.
+
+Grenzen: Die Vorschau ist eine sehr nahe Annäherung, kein exakter Nachbau des GitLab-Renderers.
+GitLab-Referenzen wie `#123` oder `@user`, PlantUML und Mathe-Formeln werden nicht gerendert, und
+`<details>` ist in der eingebetteten Ansicht immer aufgeklappt.
 
 ### Tokens
 
@@ -155,4 +174,4 @@ python app.py
 
 Aufbau: `c2g/converter.py` (Storage Format → Markdown), `c2g/confluence.py` (REST-Client,
 URL-Erkennung inkl. `/x/`-Kurzlinks und `/display/SPACE/Titel`), `c2g/gitlab.py` (Wiki-API),
-`c2g/exporter.py` (Ablauf), `app.py` (GUI), `cli.py`.
+`c2g/exporter.py` (Ablauf), `c2g/preview.py` (Markdown → HTML-Vorschau), `app.py` (GUI), `cli.py`.

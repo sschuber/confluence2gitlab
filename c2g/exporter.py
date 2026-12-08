@@ -137,7 +137,7 @@ class Exporter:
                          asset_dir, assets)
 
     # ------------------------------------------------------------ download
-    def _download_assets(self, job: ExportJob, target_dir: Path) -> dict:
+    def _download_assets(self, job: ExportJob, target_dir: Path, skip_existing: bool = False) -> dict:
         """Lädt alle referenzierten Anhänge; liefert {link: lokaler Pfad}."""
         target_dir.mkdir(parents=True, exist_ok=True)
         cache: dict = {}
@@ -155,10 +155,25 @@ class Exporter:
                 self.log(f"⚠ Anhang „{ref.filename}“ nicht gefunden – übersprungen.")
                 continue
             dest = target_dir / local
+            if skip_existing and dest.exists() and dest.stat().st_size > 0:
+                out[link] = dest
+                continue
             self.log(f"↓ {ref.filename}")
             self.c.download(att.download_url, str(dest))
             out[link] = dest
         return out
+
+    # ------------------------------------------------------------- preview
+    @staticmethod
+    def preview_root(job: ExportJob) -> Path:
+        """Cache-Ordner, der die Wiki-Struktur (uploads/…) nachbildet: relative
+        Bildpfade im Markdown funktionieren dort ohne Umschreiben."""
+        return Path(tempfile.gettempdir()) / "Confluence2GitLab" / "preview" / job.page.id
+
+    def fetch_preview_assets(self, job: ExportJob) -> Path:
+        root = self.preview_root(job)
+        self._download_assets(job, root / Path(*job.asset_dir.split("/")), skip_existing=True)
+        return root
 
     # --------------------------------------------------------------- local
     def save_local(self, job: ExportJob, markdown: str, out_dir: str) -> Path:

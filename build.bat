@@ -22,6 +22,9 @@ pyinstaller --noconfirm --clean --onefile --windowed ^
   --icon assets\icon.ico ^
   --add-data "assets;assets" ^
   --collect-all customtkinter ^
+  --collect-all tkinterweb ^
+  --collect-all tkinterweb_tkhtml ^
+  --collect-all pygments ^
   --hidden-import keyring.backends.Windows ^
   app.py || goto :error
 
