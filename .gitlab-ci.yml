@@ -1,0 +1,22 @@
+# Optional: EXE automatisch in GitLab CI bauen (benötigt einen Windows-Runner,
+# auf gitlab.com z.B. "saas-windows-medium-amd64", self-hosted: Tag eures Windows-Runners).
+stages: [test, build]
+
+test:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - pip install -r requirements.txt pytest
+    - python -m pytest -q tests
+
+build-exe:
+  stage: build
+  tags: [saas-windows-medium-amd64]
+  script:
+    - choco install python312 -y --no-progress
+    - $env:PATH = "C:\Python312;C:\Python312\Scripts;$env:PATH"
+    - python -m pip install -r requirements.txt pyinstaller
+    - python -m PyInstaller --noconfirm --onefile --windowed --name Confluence2GitLab --icon assets\icon.ico --add-data "assets;assets" --collect-all customtkinter --hidden-import keyring.backends.Windows app.py
+  artifacts:
+    paths: [dist/Confluence2GitLab.exe]
+    expire_in: 30 days
