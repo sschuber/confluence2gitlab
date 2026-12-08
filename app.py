@@ -20,6 +20,7 @@ import customtkinter as ctk
 from c2g import __version__
 from c2g.confluence import AUTH_BASIC, AUTH_CLOUD, AUTH_PAT, guess_base_url
 from c2g.exporter import Exporter, ExportJob, build_client
+from c2g.batch import ICONS, BatchItem, BatchRunner, parse_list
 from c2g.linkfix import LinkFixer, format_report
 from c2g.preview import render_document
 from c2g.settings import Settings, config_dir, get_secret, set_secret
@@ -78,6 +79,7 @@ class App(ctk.CTk):
         self.pages = {
             "export": self._build_export(),
             "settings": self._build_settings(),
+            "batch": self._build_batch(),
             "linkfix": self._build_linkfix(),
             "help": self._build_help(),
         }
@@ -94,7 +96,7 @@ class App(ctk.CTk):
         sb = ctk.CTkFrame(self, width=230, corner_radius=0, fg_color=SIDEBAR)
         sb.grid(row=0, column=0, sticky="nsw")
         sb.grid_propagate(False)
-        sb.grid_rowconfigure(6, weight=1)
+        sb.grid_rowconfigure(7, weight=1)
 
         logo = ctk.CTkFrame(sb, fg_color="transparent")
         logo.grid(row=0, column=0, padx=22, pady=(28, 30), sticky="w")
@@ -107,6 +109,7 @@ class App(ctk.CTk):
 
         self.nav = {}
         for i, (key, label) in enumerate([("export", "⬇   Exportieren"),
+                                          ("batch", "☰   Stapel"),
                                           ("linkfix", "🔧  Links reparieren"),
                                           ("settings", "⚙   Einstellungen"),
                                           ("help", "?   Hilfe")], start=1):
@@ -117,12 +120,12 @@ class App(ctk.CTk):
             b.grid(row=i, column=0, padx=14, pady=3, sticky="ew")
             self.nav[key] = b
 
-        ctk.CTkLabel(sb, text="Darstellung", text_color="#94a3b8").grid(row=7, column=0, padx=22, sticky="w")
+        ctk.CTkLabel(sb, text="Darstellung", text_color="#94a3b8").grid(row=8, column=0, padx=22, sticky="w")
         self.appearance = ctk.CTkOptionMenu(sb, values=["System", "Hell", "Dunkel"],
                                             command=self._set_appearance, width=180)
         self.appearance.set({"Light": "Hell", "Dark": "Dunkel"}.get(self.settings.appearance, "System"))
-        self.appearance.grid(row=8, column=0, padx=22, pady=(4, 12), sticky="w")
-        ctk.CTkLabel(sb, text=f"v{__version__}", text_color="#64748b").grid(row=9, column=0, padx=22, pady=(0, 18), sticky="w")
+        self.appearance.grid(row=9, column=0, padx=22, pady=(4, 12), sticky="w")
+        ctk.CTkLabel(sb, text=f"v{__version__}", text_color="#64748b").grid(row=10, column=0, padx=22, pady=(0, 18), sticky="w")
 
     def show(self, key: str):
         for k, frame in self.pages.items():
@@ -462,6 +465,258 @@ class App(ctk.CTk):
         self.run(lambda: build_client(s, token).test(),
                  lambda name: self.toast(f"Confluence OK – angemeldet als {name}", OK), "Teste Confluence …")
 
+    # ------------------------------------------------------------ batch
+    def _build_batch(self):
+        f = ctk.CTkFrame(self, fg_color="transparent")
+        f.grid_columnconfigure(0, weight=1)
+        f.grid_rowconfigure(2, weight=1)
+        f.grid_rowconfigure(4, weight=2)
+        ctk.CTkLabel(f, text="Stapelverarbeitung", font=self.font_h1).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(f, text="Viele Confluence-Links auf einmal exportieren – alles landet im selben Wiki-Ordner. "
+                     "Ein Link oder eine Seiten-ID pro Zeile, # leitet Kommentare ein.",
+                     text_color=MUTED).grid(row=1, column=0, sticky="w", pady=(0, 14))
+
+        # --- Eingabe
+        inp = Card(f)
+        inp.grid(row=2, column=0, sticky="nsew", pady=(0, 14))
+        inp.grid_columnconfigure(3, weight=1)
+        inp.grid_rowconfigure(0, weight=1)
+        self.b_text = ctk.CTkTextbox(inp, font=self.font_mono, wrap="none", corner_radius=10, height=110,
+                                     fg_color=("#f8fafc", "#151922"))
+        self.b_text.grid(row=0, column=0, columnspan=4, sticky="nsew", padx=12, pady=(12, 6))
+        self.b_text.insert("1.0", "# Ein Link oder eine Seiten-ID pro Zeile, z.B.\n"
+                                  "# https://confluence.firma.de/pages/viewpage.action?pageId=123456\n")
+        self.b_text.bind("<KeyRelease>", lambda e: self._b_count())
+        sec = dict(height=34, corner_radius=8, fg_color=("#e2e8f0", "#2b3240"), text_color=("#0f172a", "#e2e8f0"),
+                   hover_color=("#cbd5e1", "#374151"))
+        ctk.CTkButton(inp, text="📄  Aus Datei …", width=130, command=self._b_load, **sec).grid(
+            row=1, column=0, sticky="w", padx=(12, 8), pady=(0, 12))
+        ctk.CTkButton(inp, text="📋  Einfügen", width=110, command=self._b_paste, **sec).grid(
+            row=1, column=1, padx=(0, 8), pady=(0, 12))
+        ctk.CTkButton(inp, text="Leeren", width=80, command=lambda: (self.b_text.delete("1.0", "end"),
+                                                                    self._b_count()), **sec).grid(
+            row=1, column=2, padx=(0, 8), pady=(0, 12))
+        self.b_count = ctk.CTkLabel(inp, text="0 Links", text_color=MUTED)
+        self.b_count.grid(row=1, column=3, sticky="e", padx=12, pady=(0, 12))
+
+        # --- Ziel + Start
+        ctl = Card(f)
+        ctl.grid(row=3, column=0, sticky="ew", pady=(0, 14))
+        ctl.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(ctl, text="Zielordner", text_color=MUTED).grid(row=0, column=0, padx=(16, 8), pady=(14, 6))
+        self.b_dir = ctk.CTkEntry(ctl, height=36, corner_radius=8, placeholder_text="Wurzel des Wiki-Repos")
+        self.b_dir.grid(row=0, column=1, sticky="ew", pady=(14, 6))
+        if self.settings.output_dir:
+            self.b_dir.insert(0, self.settings.output_dir)
+        ctk.CTkButton(ctl, text="…", width=40, height=36, corner_radius=8, fg_color=("#e2e8f0", "#2b3240"),
+                      text_color=("#0f172a", "#e2e8f0"), hover_color=("#cbd5e1", "#374151"),
+                      command=self._b_choose).grid(row=0, column=2, padx=(6, 16), pady=(14, 6))
+        row = ctk.CTkFrame(ctl, fg_color="transparent")
+        row.grid(row=1, column=0, columnspan=3, sticky="ew", padx=16, pady=(6, 14))
+        row.grid_columnconfigure(4, weight=1)
+        ctk.CTkLabel(row, text="Vorhandene Seiten:", text_color=MUTED).grid(row=0, column=0, padx=(0, 8))
+        self.b_mode = ctk.CTkSegmentedButton(row, values=["Überspringen", "Überschreiben"], selected_color=ACCENT)
+        self.b_mode.set("Überspringen")
+        self.b_mode.grid(row=0, column=1, padx=(0, 16))
+        self.b_check = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(row, text="danach Links prüfen", variable=self.b_check,
+                      progress_color=ACCENT).grid(row=0, column=2, padx=(0, 16))
+        mk = dict(height=40, corner_radius=10, font=ctk.CTkFont(size=13, weight="bold"))
+        self.b_start = ctk.CTkButton(row, text="▶  Stapel starten", fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                     command=self.on_batch_start, width=170, **mk)
+        self.b_start.grid(row=0, column=5, padx=(0, 8))
+        self.b_stop = ctk.CTkButton(row, text="■  Abbrechen", fg_color=ERR, hover_color=("#b91c1c", "#dc2626"),
+                                    command=self.on_batch_cancel, width=130, state="disabled", **mk)
+        self.b_stop.grid(row=0, column=6)
+
+        # --- Fortschritt + Ergebnis
+        res = Card(f)
+        res.grid(row=4, column=0, sticky="nsew")
+        res.grid_columnconfigure(0, weight=1)
+        res.grid_rowconfigure(1, weight=1)
+        top = ctk.CTkFrame(res, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
+        top.grid_columnconfigure(0, weight=1)
+        self.b_progress = ctk.CTkProgressBar(top, progress_color=ACCENT, height=10)
+        self.b_progress.grid(row=0, column=0, sticky="ew", padx=(0, 12))
+        self.b_progress.set(0)
+        self.b_status = ctk.CTkLabel(top, text="Bereit", text_color=MUTED)
+        self.b_status.grid(row=0, column=1)
+        self.b_out = ctk.CTkTextbox(res, font=self.font_mono, wrap="none", corner_radius=10,
+                                    fg_color=("#f8fafc", "#151922"))
+        self.b_out.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        self.b_out.configure(state="disabled")
+        self._b_cancel = None
+        return f
+
+    def _b_inputs(self) -> list:
+        return parse_list(self.b_text.get("1.0", "end"))
+
+    def _b_count(self):
+        n = len(self._b_inputs())
+        self.b_count.configure(text=f"{n} Link{'s' if n != 1 else ''}")
+
+    def _b_load(self):
+        p = filedialog.askopenfilename(title="Liste mit Confluence-Links",
+                                       filetypes=[("Textdateien", "*.txt *.csv *.md"), ("Alle Dateien", "*.*")])
+        if p:
+            with open(p, encoding="utf-8-sig", errors="replace") as fh:
+                self.b_text.insert("end", "\n" + fh.read())
+            self._b_count()
+
+    def _b_paste(self):
+        try:
+            self.b_text.insert("end", "\n" + self.clipboard_get())
+        except Exception:
+            return
+        self._b_count()
+
+    def _b_choose(self):
+        d = filedialog.askdirectory(title="Zielordner (Wiki-Repository) wählen")
+        if d:
+            self.b_dir.delete(0, "end")
+            self.b_dir.insert(0, d)
+
+    def _b_line(self, idx: int, item: BatchItem, total: int):
+        """Ersetzt Zeile idx im Ergebnis-Fenster (eine Zeile pro Link)."""
+        width = len(str(total))
+        name = item.title or item.input
+        target = item.path or ""
+        msg = f"  ({item.message})" if item.message else ""
+        text = f"{idx + 1:>{width}}  {ICONS[item.status]}  {name}" + (f"  →  {target}" if target else "") + msg
+        tag = {"ok": "ok", "warn": "warn", "error": "err", "running": "run"}.get(item.status, "muted")
+        tb = self.b_out
+        tb.configure(state="normal")
+        tb.delete(f"{idx + 1}.0", f"{idx + 1}.end")
+        tb.insert(f"{idx + 1}.0", text, tag)
+        tb.configure(state="disabled")
+        if item.status == "running":
+            tb.see(f"{idx + 1}.0")
+
+    def on_batch_start(self):
+        if self.busy:
+            self.toast("Es läuft bereits eine Aufgabe.", WARN)
+            return
+        inputs = self._b_inputs()
+        out = self.b_dir.get().strip()
+        if not inputs:
+            self.toast("Bitte mindestens einen Link eintragen.", WARN)
+            return
+        if not out:
+            self._b_choose()
+            out = self.b_dir.get().strip()
+            if not out:
+                return
+        s = self._collect_settings()
+        if not s.confluence_url:
+            guess = guess_base_url(next((x for x in inputs if x.startswith("http")), ""))
+            if not guess:
+                self.toast("Bitte die Confluence-Basis-URL in den Einstellungen eintragen.", WARN)
+                return
+            s.confluence_url = guess
+            self.w["confluence_url"].insert(0, guess)
+        try:
+            client = build_client(s, self.w["confluence_token"].get().strip())
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Fehler", str(e))
+            return
+
+        items = [BatchItem(x) for x in inputs]
+        total = len(items)
+        dark = ctk.get_appearance_mode() == "Dark"
+        tb = self.b_out
+        tb.configure(state="normal")
+        tb.delete("1.0", "end")
+        tb.insert("1.0", "\n" * total)
+        for tag, light, darkc in (("ok", "#15803d", "#22c55e"), ("warn", "#b45309", "#f59e0b"),
+                                  ("err", "#b91c1c", "#f87171"), ("run", "#1d4ed8", "#60a5fa"),
+                                  ("muted", "#64748b", "#94a3b8"), ("head", "#0f172a", "#e2e8f0")):
+            tb.tag_config(tag, foreground=darkc if dark else light)
+        tb.configure(state="disabled")
+        for i, it in enumerate(items):
+            self._b_line(i, it, total)
+
+        self.busy = True
+        self._b_cancel = threading.Event()
+        self.b_start.configure(state="disabled")
+        self.b_stop.configure(state="normal")
+        self.btn_convert.configure(state="disabled")
+        self.b_progress.set(0)
+        self.b_status.configure(text=f"0 / {total}", text_color=ACCENT)
+        self.log(f"Stapel gestartet: {total} Links → {out}")
+        ex = Exporter(s, client, log=lambda m: self.q.put(("log", m)))
+        done_count = [0]
+
+        def update(i, it):
+            if it.status not in ("running", "pending"):
+                done_count[0] += 1
+            self.q.put(("call", self._b_update, i, BatchItem(**vars(it)), total, done_count[0]))
+
+        overwrite = self.b_mode.get() == "Überschreiben"
+        check = self.b_check.get()
+
+        def work():
+            try:
+                summary = BatchRunner(ex, out, overwrite=overwrite, on_update=update,
+                                      cancel=self._b_cancel).run(items)
+                rep = LinkFixer(out).run(apply=False) if check else None
+                self.q.put(("call", self._b_finished, summary, out, rep))
+            except Exception as e:  # noqa: BLE001
+                self.q.put(("call", self._b_failed, str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _b_update(self, idx, item, total, done):
+        self._b_line(idx, item, total)
+        self.b_progress.set(done / total if total else 1)
+        self.b_status.configure(text=f"{done} / {total}")
+
+    def _b_end(self):
+        self.busy = False
+        self.b_start.configure(state="normal")
+        self.b_stop.configure(state="disabled")
+        self.btn_convert.configure(state="normal")
+
+    def _b_failed(self, msg):
+        self._b_end()
+        self.b_status.configure(text="Fehler", text_color=ERR)
+        messagebox.showerror("Stapel abgebrochen", msg)
+
+    def _b_finished(self, summary, out, linkrep):
+        self._b_end()
+        self.b_progress.set(1)
+        failed = summary.count("error")
+        self.b_status.configure(text=summary.text(), text_color=ERR if failed else OK)
+        tb = self.b_out
+        tb.configure(state="normal")
+        tb.insert("end", f"\n{summary.text()}\n", "head")
+        with_warn = [i for i in summary.items if i.warnings and i.status == "warn"]
+        if with_warn:
+            tb.insert("end", "\nHinweise je Seite:\n", "head")
+            for it in with_warn:
+                tb.insert("end", f"  {it.path}\n", "warn")
+                for w in it.warnings:
+                    tb.insert("end", f"      {w}\n", "muted")
+        if linkrep is not None:
+            if linkrep.issues:
+                tb.insert("end", f"\nLink-Prüfung im Zielordner: {len(linkrep.fixed)} reparierbar, "
+                                 f"{len(linkrep.unresolved)} offen → Seite „Links reparieren“.\n", "warn")
+                self.lf_dir.delete(0, "end")
+                self.lf_dir.insert(0, out)
+            else:
+                tb.insert("end", "\nLink-Prüfung im Zielordner: ✔ alle Links in Ordnung.\n", "ok")
+        tb.configure(state="disabled")
+        tb.see("end")
+        self.settings.output_dir = out
+        self.settings.save()
+        self.toast(f"Stapel fertig: {summary.text()}", ERR if failed else OK)
+
+    def on_batch_cancel(self):
+        if self._b_cancel is not None:
+            self._b_cancel.set()
+            self.b_stop.configure(state="disabled")
+            self.b_status.configure(text="Breche nach der aktuellen Seite ab …", text_color=WARN)
+
     # ---------------------------------------------------------- linkfix
     def _build_linkfix(self):
         f = ctk.CTkFrame(self, fg_color="transparent")
@@ -731,6 +986,8 @@ class App(ctk.CTk):
                     self.busy = False
                     self._set_busy(False)
                     item[1](item[2])
+                elif item[0] == "call":
+                    item[1](*item[2:])
                 elif item[0] == "preview_assets":
                     if item[1] is self.job:
                         self._render_preview(force=True)
@@ -832,6 +1089,8 @@ HELP_TEXT = """1.  Einstellungen → Confluence-Basis-URL und Token eintragen, �
 3.  „Konvertieren“ – das Tool holt die Seite im Confluence-Speicherformat über die REST-API und erzeugt GitLab-Markdown. Das Ergebnis kann im Editor noch angepasst werden. Hinweise (z.B. nicht übertragbare Makros) stehen im Protokoll und als Kommentar im Markdown.
 
 Vorschau: Der Reiter „Vorschau“ (Strg+P) zeigt das Markdown gerendert – inklusive Bildern, Tabellen, Hinweisboxen und Inhaltsverzeichnis. „Im Browser öffnen“ zeigt zusätzlich Mermaid-Diagramme. Änderungen im Editor sind beim Wechsel in die Vorschau sofort sichtbar.
+
+Stapel: Viele Links untereinander einfügen (oder eine .txt-Datei laden), Zielordner wählen, „Stapel starten“. Fehler bei einzelnen Seiten stoppen den Stapel nicht, doppelte Seiten werden nur einmal exportiert, gleiche Titel bekommen den Bereichsschlüssel als Zusatz. Vorhandene Dateien werden übersprungen oder überschrieben (Schalter).
 
 Links reparieren: Werden .md-Dateien in andere Ordner verschoben, stimmen relative Bildpfade (../uploads/…) nicht mehr. Die Seite „Links reparieren“ (oder fix_links.py) prüft den ganzen Wiki-Ordner und berechnet die Links neu.
 

@@ -74,14 +74,22 @@ class Exporter:
 
     # ------------------------------------------------------------- prepare
     def prepare(self, page_input: str) -> ExportJob:
+        return self.convert(self.fetch(page_input))
+
+    def fetch(self, page_input: str) -> Page:
         ref = parse_page_input(page_input)
         page_id = self.c.resolve(ref)
         self.log(f"Lade Seite {page_id} …")
         page = self.c.get_page(page_id)
         self.log(f"„{page.title}“ (Bereich {page.space_key}, Version {page.version}, "
                  f"{len(page.attachments)} Anhänge)")
+        return page
 
-        title = clean_title(page.title, self.st.ascii_filenames)
+    def convert(self, page: Page, title_suffix: str = "") -> ExportJob:
+        """title_suffix: hängt z.B. den Bereichsschlüssel an, wenn zwei Seiten
+        gleich heißen (sonst würden sie dieselbe Datei belegen)."""
+        title = clean_title(page.title + (f" {title_suffix}" if title_suffix else ""),
+                            self.st.ascii_filenames)
         page_slug = slugify(title)
         slug = join_prefix(self.st.wiki_prefix, page_slug)
         asset_dir = f"uploads/{page_slug}"

@@ -2,8 +2,9 @@
 
 Ein kleines Windows-Tool mit moderner Oberfläche (hell/dunkel). Es ruft eine Confluence-Seite per
 REST-API ab, wandelt sie in **GitLab Flavored Markdown** um und speichert sie samt Bildern als
-Dateien, die zum GitLab-Wiki passen. Einchecken machst du selbst mit Git. Dazu gibt es eine
-**Link-Reparatur** für den Fall, dass du Seiten später in andere Ordner verschiebst.
+Dateien, die zum GitLab-Wiki passen. Einchecken machst du selbst mit Git. Viele Seiten auf einmal
+gehen per **Stapelverarbeitung**. Dazu gibt es eine **Link-Reparatur** für den Fall, dass du Seiten
+später in andere Ordner verschiebst.
 
 ![Screenshot](assets/screenshot.png)
 
@@ -56,6 +57,43 @@ Für Links gelten die Regeln des GitLab-Wikis
 Bildpfade sind also relativ (`../uploads/…`). Das funktioniert in GitLab und genauso in VS Code
 oder anderen Markdown-Editoren. Der Haken: Wird eine `.md`-Datei in einen anderen Ordner
 verschoben, stimmen die Pfade nicht mehr. Dafür gibt es die Link-Reparatur.
+
+## Stapelverarbeitung
+
+![Stapelverarbeitung](assets/screenshot-batch.png)
+
+Seite **Stapel** in der GUI: Links untereinander einfügen (oder eine `.txt`-Datei laden),
+Zielordner wählen, **Stapel starten**. Alle Seiten landen im selben Ordner, jede Zeile zeigt ihren
+Status live.
+
+```text
+# seiten.txt – ein Link oder eine Seiten-ID pro Zeile, # = Kommentar
+https://confluence.firma.de/pages/viewpage.action?pageId=123456
+https://confluence.firma.de/display/OPS/Runbook
+https://firma.atlassian.net/wiki/spaces/OPS/pages/98765/Deployment
+https://confluence.firma.de/x/AbCdE
+777888
+```
+
+Was der Stapel macht:
+
+| Fall | Verhalten |
+|---|---|
+| Fehler bei einer Seite (404, keine Rechte …) | wird an der Zeile gemeldet, der Rest läuft weiter |
+| dieselbe Seite mehrfach in der Liste (auch über verschiedene URL-Formen) | nur einmal exportiert (`≡ doppelt`) |
+| zwei verschiedene Seiten mit gleichem Titel | die zweite bekommt den Bereichsschlüssel als Zusatz (`Runbook-DEV.md`), notfalls die Seiten-ID. Das gilt auch gegenüber Dateien, die schon im Ordner liegen (erkannt am Herkunftskommentar) |
+| Datei existiert schon | je nach Schalter **Überspringen** oder **Überschreiben** |
+| Abbrechen | die laufende Seite wird fertig geschrieben, der Rest als abgebrochen markiert |
+
+Weil alle Seiten nach demselben Namensschema benannt werden, funktionieren Links *zwischen* den
+exportierten Seiten direkt. Mit **danach Links prüfen** läuft am Ende die Link-Prüfung über den
+Zielordner (nur prüfen, nichts ändern).
+
+Per Kommandozeile:
+
+```bash
+python cli.py --list seiten.txt --out C:\wiki\projekt.wiki --overwrite
+```
 
 ## Links reparieren (nach dem Verschieben)
 
@@ -186,8 +224,12 @@ curl.exe -i -H "Authorization: Bearer DEIN_TOKEN" https://confluence.firma.de/re
 python cli.py "https://confluence.firma.de/pages/viewpage.action?pageId=123" --out C:\wiki\projekt.wiki
 ```
 
+Mehrere Seiten: einfach mehrere Links angeben oder `--list seiten.txt` (siehe Stapelverarbeitung).
+`--overwrite` überschreibt vorhandene Dateien, sonst werden sie übersprungen.
+
 Der Token kommt aus dem Anmeldeinformationsspeicher oder aus `C2G_CONFLUENCE_TOKEN`.
-`--strict` liefert Exit-Code 2, sobald es Konvertierungshinweise gibt.
+Exit-Code 1, wenn mindestens eine Seite fehlgeschlagen ist; mit `--strict` Exit-Code 2, sobald
+es Konvertierungshinweise gibt.
 
 ## Entwicklung
 
