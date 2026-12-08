@@ -234,6 +234,8 @@ summary {{ font-weight: bold; cursor: pointer; margin-bottom: 6px; }}
 .toc ul {{ margin-bottom: 6px; }}
 kbd {{ font-family: {mono}; border: 1px solid {c['border']}; padding: 0 4px; }}
 mark {{ background-color: #fff3a0; }}
+.c2g-banner {{ padding: 8px 12px; margin-bottom: 16px; font-size: 13px; border: 1px solid #dd2b0e;
+              color: #dd2b0e; background-color: {"#3a1d1a" if dark else "#fdf0ee"}; }}
 """
 
 
@@ -259,13 +261,124 @@ def _tk_safe(body: str) -> str:
     return body
 
 
-def render_document(markdown: str, title: str = "Vorschau", dark: bool = False,
-                    for_browser: bool = False, base_href: Optional[str] = None) -> str:
-    body = render_body(markdown, dark)
+def wrap_document(body: str, title: str = "Vorschau", dark: bool = False, for_browser: bool = False,
+                  base_href: Optional[str] = None, extra_css: str = "") -> str:
     if not for_browser:
         body = _tk_safe(body)
     base = f'<base href="{_html.escape(base_href)}">' if base_href else ""
-    script = (MERMAID_JS % ("dark" if dark else "default")) if for_browser and "pre class=\"mermaid\"" in body else ""
+    script = (MERMAID_JS % ("dark" if dark else "default")) if for_browser and 'class="mermaid"' in body else ""
     return (f'<!DOCTYPE html>\n<html lang="de"><head><meta charset="utf-8">{base}'
-            f"<title>{_html.escape(title)}</title><style>{css(dark, for_browser)}</style></head>"
+            f"<title>{_html.escape(title)}</title><style>{css(dark, for_browser)}{extra_css}</style></head>"
             f"<body>{body}{script}</body></html>")
+
+
+def render_document(markdown: str, title: str = "Vorschau", dark: bool = False,
+                    for_browser: bool = False, base_href: Optional[str] = None) -> str:
+    """Lokale Vorschau (ohne Netzwerk)."""
+    return wrap_document(render_body(markdown, dark), title, dark, for_browser, base_href)
+
+
+# ------------------------------------------------------- GitLab-Rendering
+# Die Markdown-API liefert exakt das HTML, das GitLab erzeugt (gleicher Parser,
+# gleiche Filter, gleiche HTML-Bereinigung). Es ist aber für GitLabs eigene
+# Oberfläche gedacht: Bilder werden per JavaScript nachgeladen ("lazy"), Pfade
+# sind relativ zum GitLab-Server, Anker haben ein "user-content-"-Präfix.
+# postprocess_gitlab_html() macht daraus eine eigenständige Seite, ohne den
+# Inhalt zu verändern.
+
+def gitlab_css(dark: bool) -> str:
+    """Stile für GitLabs CSS-Klassen (Alerts, TOC, Rouge-Syntaxhervorhebung)."""
+    parts = []
+    for kind, (_i, label, col, bg_light, bg_dark) in ALERTS.items():
+        parts.append(f".markdown-alert-{kind} {{ border-left: 4px solid {col}; background-color: "
+                     f"{bg_dark if dark else bg_light}; padding: 8px 14px; margin-bottom: 14px; }}\n"
+                     f".markdown-alert-{kind} .markdown-alert-title {{ color: {col}; font-weight: bold; }}")
+    parts.append(".section-nav { border: 1px solid #8884; padding: 6px 12px 6px 0; margin-bottom: 16px; }")
+    parts.append("a.anchor { display: none; } .gl-hidden, .sr-only { display: none; }")
+    if _pyg_highlight:
+        try:
+            parts.append(HtmlFormatter(style="monokai" if dark else "default").get_style_defs(".highlight"))
+            parts.append(".highlight { background-color: transparent; }" if not dark else "")
+        except Exception:
+            pass
+    return "\n".join(parts)
+
+
+def postprocess_gitlab_html(html: str, gitlab_base: str, local_marker: str = "",
+                            for_browser: bool = False) -> str:
+    """Macht GitLabs HTML ohne GitLab-Frontend anzeigbar.
+
+    local_marker: z.B. "uploads/Meine-Seite/" - Bilder/Links, die darauf zeigen,
+    werden auf den lokalen Vorschau-Cache umgebogen (die Dateien sind ja noch
+    nicht in GitLab).
+    """
+    from urllib.parse import unquote
+
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "html.parser")
+    base = gitlab_base.rstrip("/")
+    marker = unquote(local_marker)
+
+    def localize(*candidates):
+        for c in candidates:
+            if not c:
+                continue
+            u = unquote(c)
+            if marker and marker in u:
+                return quote_path(u[u.index(marker):])
+        return None
+
+    def absolute(url):
+        if url and url.startswith("/") and not url.startswith("//"):
+            return base + url
+        return url
+
+    for tag in soup.find_all(["copy-code", "button", "script", "gl-copy-button"]):
+        tag.decompose()
+    for img in soup.find_all("img"):
+        real = img.get("data-src") or img.get("src", "")
+        local = localize(img.get("data-canonical-src"), real)
+        img["src"] = local or absolute(real)
+        for a in ("data-src", "data-canonical-src", "loading", "decoding"):
+            img.attrs.pop(a, None)
+        if "lazy" in (img.get("class") or []):
+            img["class"] = [c for c in img["class"] if c != "lazy"]
+    for a in soup.find_all("a"):
+        href = a.get("href")
+        if not href:
+            continue
+        a["href"] = localize(a.get("data-canonical-src"), href) or absolute(href)
+    for el in soup.find_all(id=True):
+        if el["id"].startswith("user-content-"):
+            el["id"] = el["id"][len("user-content-"):]
+    # Mermaid: GitLab liefert Code + JS-Hook; wir geben mermaid.js den Quelltext
+    for pre in soup.find_all("pre"):
+        if pre.get("lang") == "mermaid" or "language-mermaid" in (pre.get("class") or []):
+            new = soup.new_tag("pre")
+            new["class"] = ["mermaid"]
+            new.string = pre.get_text()
+            pre.replace_with(new)
+    # Tkhtml mag keine Custom Elements; gl-emoji -> span
+    for emo in soup.find_all("gl-emoji"):
+        emo.name = "span"
+    return str(soup)
+
+
+def quote_path(p: str) -> str:
+    from urllib.parse import quote
+    return quote(p, safe="/#")
+
+
+def render_gitlab_document(gitlab_html: str, gitlab_base: str, title: str = "Vorschau",
+                           dark: bool = False, for_browser: bool = False,
+                           local_marker: str = "", banner: str = "") -> str:
+    body = postprocess_gitlab_html(gitlab_html, gitlab_base, local_marker, for_browser)
+    if banner:
+        body = banner + body
+    return wrap_document(body, title, dark, for_browser, extra_css=gitlab_css(dark))
+
+
+def banner_html(text: str, ok: bool = True) -> str:
+    cls = "c2g-banner-ok" if ok else "c2g-banner-err"
+    return f'<div class="c2g-banner {cls}">{_html.escape(text)}</div>'

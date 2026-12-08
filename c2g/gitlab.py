@@ -23,7 +23,8 @@ class GitLabWikiClient:
             raise GitLabError("GitLab-URL, Projekt und Token müssen in den Einstellungen gesetzt sein.")
         self.base = base_url.rstrip("/")
         # Projekt als ID ("1234") oder Pfad ("gruppe/projekt") - Pfad muss URL-kodiert werden
-        self.project = quote(project.strip().strip("/"), safe="")
+        self.project_raw = project.strip().strip("/")
+        self.project = quote(self.project_raw, safe="")
         self.timeout = timeout
         self.s = make_session()
         self.s.headers["PRIVATE-TOKEN"] = token
@@ -72,6 +73,28 @@ class GitLabWikiClient:
             r = self.s.put(self._url(f"/wikis/{quote(slug, safe='')}"), data=payload,
                            timeout=self.timeout)
         return self._check(r)
+
+    def render_markdown(self, text: str) -> str:
+        """Rendert Markdown mit GitLabs eigenem Renderer (wie im Wiki).
+
+        Doku: https://docs.gitlab.com/api/markdown/ - ``project`` sorgt dafür,
+        dass Referenzen (#123, @user, Labels) im Kontext dieses Projekts
+        aufgelöst werden.
+        """
+        r = self.s.post(f"{self.base}/api/v4/markdown",
+                        json={"text": text, "gfm": True, "project": self.project_raw},
+                        timeout=self.timeout)
+        if r.status_code == 400 and "project" in r.text.lower():
+            # Projekt unbekannt/kein Zugriff: ohne Projektkontext rendern
+            r = self.s.post(f"{self.base}/api/v4/markdown", json={"text": text, "gfm": True},
+                            timeout=self.timeout)
+        if r.status_code in (401, 403):
+            raise GitLabError(f"{r.status_code} – Markdown-API abgelehnt. Token braucht Scope "
+                              "'api' oder 'read_api' und Lesezugriff auf das Projekt.")
+        data = self._check(r)
+        if "html" not in data:
+            raise GitLabError("Unerwartete Antwort der Markdown-API (kein 'html').")
+        return data["html"]
 
     def page_web_url(self, slug: str) -> str:
         r = self.s.get(f"{self.base}/api/v4/projects/{self.project}", timeout=self.timeout)

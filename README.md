@@ -34,7 +34,23 @@ im Browser.
 Mermaid-Diagramme (Script vom CDN jsDelivr; ist das gesperrt, bleibt der Diagramm-Code sichtbar)
 und farbige Emojis.
 
-Grenzen: Die Vorschau ist eine sehr nahe Annäherung, kein exakter Nachbau des GitLab-Renderers.
+**Lokal oder GitLab (exakt).** Über den Schalter im Vorschau-Reiter wählst du den Renderer:
+
+* **Lokal** rendert offline mit markdown-it-py. Das geht schnell und braucht keinen GitLab-Zugang.
+* **GitLab (exakt)** schickt das Markdown an die Markdown-API deines GitLab
+  (`POST /api/v4/markdown`, im Kontext des eingestellten Projekts) und zeigt GitLabs eigenes HTML an.
+  Dieselben Parser, Filter und dieselbe HTML-Bereinigung wie im Wiki: Was GitLab entfernt oder anders
+  interpretiert, siehst du also genau so. `#123`, `@user` und `:emoji:` werden aufgelöst, und
+  PlantUML/Kroki erscheinen, sofern auf der Instanz aktiviert. Bilder kommen weiter aus dem lokalen
+  Cache, weil sie noch nicht in GitLab liegen. Dafür braucht der GitLab-Token den Scope `api` oder
+  `read_api`. Schlägt der Aufruf fehl, zeigt die Vorschau die lokale Darstellung mit rotem Hinweis.
+
+  Was nicht exakt ist: GitLab rendert über diese API im *Projekt*-Kontext, nicht im Wiki-Kontext.
+  Ziele von Seitenlinks können deshalb abweichen. Die Gestaltung (Schrift, Farben) kommt vom Tool,
+  weil GitLabs eigenes Stylesheet in der eingebetteten Ansicht nicht funktioniert. Der Inhalt
+  stammt 1:1 von GitLab, das Aussehen ist nachempfunden.
+
+Grenzen der lokalen Vorschau: Sie ist eine sehr nahe Annäherung, kein exakter Nachbau des GitLab-Renderers.
 GitLab-Referenzen wie `#123` oder `@user`, PlantUML und Mathe-Formeln werden nicht gerendert, und
 `<details>` ist in der eingebetteten Ansicht immer aufgeklappt.
 

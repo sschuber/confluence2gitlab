@@ -21,7 +21,7 @@ from c2g import __version__
 from c2g.confluence import AUTH_BASIC, AUTH_CLOUD, AUTH_PAT, guess_base_url
 from c2g.exporter import Exporter, ExportJob, build_client
 from c2g.gitlab import GitLabWikiClient
-from c2g.preview import render_document
+from c2g.preview import banner_html, render_document, render_gitlab_document
 from c2g.settings import Settings, config_dir, get_secret, set_secret
 
 ACCENT = ("#2563eb", "#3b82f6")
@@ -35,6 +35,7 @@ WARN = ("#d97706", "#f59e0b")
 ERR = ("#dc2626", "#ef4444")
 
 AUTH_LABELS = {AUTH_CLOUD: "Cloud", AUTH_PAT: "Server/DC · Token (Bearer)", AUTH_BASIC: "Server/DC · Passwort"}
+PREVIEW_MODES = {"local": "Lokal", "gitlab": "GitLab (exakt)"}
 URL_HINT = re.compile(r"(/pages/|/display/|pageId=|/x/[A-Za-z0-9_-]+)")
 
 
@@ -231,11 +232,15 @@ class App(ctk.CTk):
     def _build_preview(self, tab):
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(1, weight=1)
-        bar = ctk.CTkFrame(tab, fg_color="transparent")
+        bar = ctk.CTkFrame(tab, fg_color="transparent")  # Moduswahl, Hinweis, Knöpfe
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         bar.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(bar, text="Gerenderte Vorschau, nah am GitLab-Wiki. Mermaid-Diagramme und farbige "
-                     "Emojis zeigt nur der Browser.", text_color=MUTED, anchor="w").grid(row=0, column=0, sticky="w")
+        self.preview_mode = ctk.CTkSegmentedButton(bar, values=list(PREVIEW_MODES.values()),
+                                                   command=self._preview_mode_changed, selected_color=ACCENT)
+        self.preview_mode.set(PREVIEW_MODES.get(self.settings.preview_mode, PREVIEW_MODES["local"]))
+        self.preview_mode.grid(row=0, column=0, sticky="w")
+        self.lbl_preview = ctk.CTkLabel(bar, text="", text_color=MUTED, anchor="w")
+        self.lbl_preview.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
         ctk.CTkButton(bar, text="⟳  Aktualisieren", width=130, height=32, corner_radius=8,
                       fg_color=("#e2e8f0", "#2b3240"), text_color=("#0f172a", "#e2e8f0"),
                       hover_color=("#cbd5e1", "#374151"),
@@ -246,6 +251,8 @@ class App(ctk.CTk):
         self._preview_key = None
         self._preview_html = ""
         self._preview_base = None
+        self._render_seq = 0
+        self._update_preview_label()
         try:
             from tkinterweb import HtmlFrame
 
@@ -272,20 +279,78 @@ class App(ctk.CTk):
         root.mkdir(parents=True, exist_ok=True)
         return root
 
+    def _preview_mode_changed(self, label: str):
+        mode = next(k for k, v in PREVIEW_MODES.items() if v == label)
+        if mode == "gitlab" and not self._gitlab_ready():
+            self.toast("Für die exakte Vorschau GitLab-URL, Projekt und Token in den Einstellungen eintragen.", WARN)
+            self.preview_mode.set(PREVIEW_MODES["local"])
+            mode = "local"
+        self.settings.preview_mode = mode
+        self.settings.save()
+        self._update_preview_label()
+        self._render_preview(force=True)
+
+    def _update_preview_label(self):
+        if self.settings.preview_mode == "gitlab":
+            text = ("Exakt: GitLab rendert das Markdown selbst (Markdown-API). Seitenlinks löst GitLab dabei im "
+                    "Projekt- statt im Wiki-Kontext auf.")
+        else:
+            text = "Lokal und offline, nah am GitLab-Wiki. Mermaid und farbige Emojis zeigt nur der Browser."
+        self.lbl_preview.configure(text=text)
+
+    def _gitlab_ready(self) -> bool:
+        s = self._collect_settings()
+        return bool(s.gitlab_url and s.gitlab_project and self.w["gitlab_token"].get().strip())
+
+    def _build_preview_html(self, md: str, dark: bool, for_browser: bool, on_ready):
+        """Erzeugt das Vorschau-HTML lokal (sofort) oder über GitLab (im Hintergrund)
+        und ruft on_ready(html) im GUI-Thread auf."""
+        title = self.job.page.title if self.job else "Vorschau"
+        if self.settings.preview_mode != "gitlab":
+            try:
+                on_ready(render_document(md, title=title, dark=dark, for_browser=for_browser))
+            except Exception as e:  # noqa: BLE001
+                on_ready(f"<pre>Vorschau-Fehler: {e}</pre>")
+            return
+        s = self._collect_settings()
+        token = self.w["gitlab_token"].get().strip()
+        marker = (self.job.asset_dir + "/") if self.job else ""
+        self._render_seq += 1
+        seq = self._render_seq
+        self.set_status("GitLab rendert die Vorschau …", ACCENT)
+
+        def work():
+            try:
+                html = GitLabWikiClient(s.gitlab_url, s.gitlab_project, token).render_markdown(md)
+                host = urlparse(s.gitlab_url).netloc
+                doc = render_gitlab_document(html, s.gitlab_url, title, dark, for_browser, marker)
+                self.q.put(("call", lambda _: done(doc, f"Von GitLab gerendert ({host})"), None))
+            except Exception as e:  # noqa: BLE001
+                msg = f"GitLab-Rendering fehlgeschlagen – lokale Vorschau angezeigt. Grund: {e}"
+                local = render_document(md, title=title, dark=dark, for_browser=for_browser)
+                local = local.replace("<body>", "<body>" + banner_html(msg, ok=False), 1)
+                self.q.put(("call", lambda _: done(local, "GitLab-Rendering fehlgeschlagen", error=True), None))
+
+        def done(doc, status, error=False):
+            if seq != self._render_seq:   # inzwischen neuer Auftrag -> verwerfen
+                return
+            self.set_status(status, ERR if error else OK)
+            on_ready(doc)
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _render_preview(self, force: bool = False):
         if self.preview is None or self.tabs.get() != "Vorschau":
             return
         md = self._current_md()
         dark = ctk.get_appearance_mode() == "Dark"
-        key = (md, dark, id(self.job))
+        key = (md, dark, id(self.job), self.settings.preview_mode)
         if key == self._preview_key and not force:
             return
         self._preview_key = key
-        title = self.job.page.title if self.job else "Vorschau"
-        try:
-            html = render_document(md, title=title, dark=dark)
-        except Exception as e:  # noqa: BLE001
-            html = f"<pre>Vorschau-Fehler: {e}</pre>"
+        self._build_preview_html(md, dark, False, self._show_preview_html)
+
+    def _show_preview_html(self, html: str):
         self._preview_base = self._preview_root().as_uri() + "/"
         self._preview_html = html
         try:
@@ -319,10 +384,13 @@ class App(ctk.CTk):
             self.toast("Noch kein Markdown vorhanden.", WARN)
             return
         dark = ctk.get_appearance_mode() == "Dark"
-        title = self.job.page.title if self.job else "Vorschau"
         path = self._preview_root() / "vorschau.html"
-        path.write_text(render_document(md, title=title, dark=dark, for_browser=True), encoding="utf-8")
-        webbrowser.open(path.as_uri())
+
+        def open_it(html: str):
+            path.write_text(html, encoding="utf-8")
+            webbrowser.open(path.as_uri())
+
+        self._build_preview_html(md, dark, True, open_it)
 
     def _prefetch_preview_assets(self, job: ExportJob):
         """Bilder im Hintergrund in den Vorschau-Cache laden (blockiert nichts)."""
@@ -661,6 +729,8 @@ class App(ctk.CTk):
                 elif item[0] == "done":
                     self.busy = False
                     self._set_busy(False)
+                    item[1](item[2])
+                elif item[0] == "call":
                     item[1](item[2])
                 elif item[0] == "preview_assets":
                     if item[1] is self.job:

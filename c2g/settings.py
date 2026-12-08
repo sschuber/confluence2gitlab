@@ -37,6 +37,7 @@ class Settings:
     ascii_filenames: bool = False
     jira_url: str = ""
     appearance: str = "System"        # System | Dark | Light
+    preview_mode: str = "local"       # local | gitlab
 
     @classmethod
     def load(cls) -> "Settings":
